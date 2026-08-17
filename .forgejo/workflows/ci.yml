@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified package to deb.sub-net.at
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: switchyard-ci
+  cancel-in-progress: false
+
+env:
+  CARGO_HOME: /var/lib/act_runner/.cargo
+  RUSTUP_HOME: /var/lib/act_runner/.rustup
+
+jobs:
+  build:
+    runs-on: linux-amd64
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          command -v cmake >/dev/null || { apt-get update && apt-get install -y cmake; }
+          rustc --version
+          cargo --version
+          cmake --version | head -1
+          dpkg-deb --version | head -1
+
+      - name: Build and inspect Debian package
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          base=$(awk '/^\[workspace\.package\]/{f=1} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
+          test -n "$base"
+          version="${base}+subnet$(git rev-list --count HEAD)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+          rm -rf dist
+          packaging/build-deb.sh "$version"
+
+          shopt -s nullglob
+          debs=(dist/switchyard-server_*_amd64.deb)
+          test "${#debs[@]}" -eq 1
+          deb_file=${debs[0]}
+
+          test "$(dpkg-deb --field "$deb_file" Package)" = switchyard-server
+          test "$(dpkg-deb --field "$deb_file" Version)" = "$version"
+          test "$(dpkg-deb --field "$deb_file" Architecture)" = amd64
+          dpkg-deb --contents "$deb_file"
+
+      - name: Smoke test packaged binary
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(dist/switchyard-server_*_amd64.deb)
+          deb_file=${debs[0]}
+          dpkg-deb --fsys-tarfile "$deb_file" | tar -xO ./usr/bin/switchyard-server > /tmp/switchyard-server
+          chmod +x /tmp/switchyard-server
+          /tmp/switchyard-server --version
+          # The shipped skeleton config (empty targets/routes) must validate.
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          dpkg-deb --fsys-tarfile "$deb_file" | tar -xO ./etc/switchyard/routes.toml > "$tmp/routes.toml"
+          /tmp/switchyard-server --config "$tmp/routes.toml" --dry-run
+
+      - name: Publish verified Debian package
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.publish == 'true')
+        env:
+          DEB_DEPLOY_SSH_KEY: ${{ secrets.DEB_DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEB_DEPLOY_SSH_KEY"
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+
+          known_hosts=$HOME/.ssh/known_hosts
+          test -f "$known_hosts"
+          test ! -L "$known_hosts"
+          ssh-keygen -F deb01.corp.sub-net.at -f "$known_hosts" >/dev/null
+
+          shopt -s nullglob
+          debs=(dist/switchyard-server_*_amd64.deb)
+          test "${#debs[@]}" -eq 1
+          deb_file=${debs[0]}
+          remote=reprepro@deb01.corp.sub-net.at
+          remote_file=/srv/repos/debian/incoming/switchyard-server-${GITHUB_RUN_ID}.deb
+          ssh_opts=(
+            -F /dev/null
+            -6
+            -o BatchMode=yes
+            -o PasswordAuthentication=no
+            -o KbdInteractiveAuthentication=no
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known_hosts"
+            -o GlobalKnownHostsFile=/dev/null
+            -o ConnectTimeout=10
+            -o ServerAliveInterval=5
+            -o ServerAliveCountMax=3
+          )
+
+          eval "$(ssh-agent -s)" >/dev/null
+          cleanup() {
+            # The validated, fixed-format remote path is intentionally expanded locally.
+            # shellcheck disable=SC2029
+            ssh "${ssh_opts[@]}" "$remote" "rm -f '$remote_file'" || true
+            ssh-agent -k >/dev/null || true
+          }
+          trap cleanup EXIT
+          printf '%s\n' "$DEB_DEPLOY_SSH_KEY" | ssh-add -
+
+          scp "${ssh_opts[@]}" "$deb_file" "$remote:$remote_file"
+          # The validated, fixed-format remote path is intentionally expanded locally.
+          # shellcheck disable=SC2029
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cd /srv/repos/debian && reprepro includedeb trixie '$remote_file'"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cd /srv/repos/debian && reprepro export trixie"
+          printf 'Published %s to deb.sub-net.at\n' "$deb_file"

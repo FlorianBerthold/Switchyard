@@ -1,0 +1,17 @@
+# Switchyard deployment — schema: docs/reference/toml_schema.md
+# WARNING: the server has NO listener auth. Bind to trusted networks only.
+# Managed by Ansible (roles/switchyard) — local edits are overwritten.
+schema_version = 1
+
+[llm_clients.gpu02_vllm]
+format = "openai_chat"
+base_url = "http://gpu02.corp.sub-net.at:8082/v1"
+
+[targets.local]
+id = "local-qwen36-35b-a3b"
+llm_client = "gpu02_vllm"
+
+[routes.local]
+id = "local"
+type = "passthrough"
+target = "local"

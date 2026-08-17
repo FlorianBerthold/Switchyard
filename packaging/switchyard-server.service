@@ -1,0 +1,28 @@
+[Unit]
+Description=Switchyard LLM routing proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=switchyard
+Group=switchyard
+# Upstream credentials for [llm_clients] api_key_env entries, e.g. LITELLM_KEY=...
+EnvironmentFile=-/etc/switchyard/env
+ExecStart=/usr/bin/switchyard-server --config /etc/switchyard/routes.toml --host :: --port 4400 --routing-log-file /var/lib/switchyard/routing.jsonl
+Restart=on-failure
+RestartSec=5
+StateDirectory=switchyard
+
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/switchyard
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

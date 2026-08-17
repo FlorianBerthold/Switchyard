@@ -1,0 +1,55 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Weekly, Monday 04:17 (off the herd marks)
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: switchyard-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: linux-amd64
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository (full history)
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream/main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "forgejo-actions"
+          git config user.email "actions@git.sub-net.at"
+
+          git remote add upstream https://github.com/NVIDIA-NeMo/Switchyard.git 2>/dev/null || true
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          if git merge --no-edit upstream/main; then
+            git push "https://x-access-token:${GH_TOKEN}@git.sub-net.at/Sub-Net/switchyard.git" main
+            echo "Merged upstream/main and pushed."
+          else
+            git merge --abort || true
+            body="Automatic merge of upstream/main failed with conflicts. Manual resolution required. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            curl -sf -X POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" \
+              -H "Authorization: token ${GH_TOKEN}" -H "Content-Type: application/json" \
+              -d "$(jq -cn --arg title "Upstream sync conflict $(date -u +%Y-%m-%d)" --arg body "$body" \
+                    '{title: $title, body: $body}')"
+            exit 1
+          fi
