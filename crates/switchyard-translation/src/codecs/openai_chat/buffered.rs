@@ -191,8 +191,38 @@ impl FormatCodec for OpenAiChatCodec {
             body.insert("model".to_string(), Value::String(model.clone()));
         }
 
+        // Strict chat templates (e.g. Mistral-family) reject a request carrying
+        // more than one system message, so all leading system-shaped content —
+        // system instructions first, then any leading system messages — folds
+        // into a single system message at position 0. A system message later in
+        // the conversation is not system-shaped to those templates and keeps
+        // its historical encoding.
+        let mut system_parts: Vec<String> = request
+            .instructions
+            .iter()
+            .filter(|instruction| instruction.role == Role::System)
+            .map(|instruction| text_from_blocks(&instruction.content, "\n\n"))
+            .collect();
+        let mut conversation = &request.messages[..];
+        while let Some((first, rest)) = conversation.split_first() {
+            if first.role != Role::System {
+                break;
+            }
+            system_parts.push(text_from_blocks(&first.content, "\n\n"));
+            conversation = rest;
+        }
+
         let mut messages = Vec::new();
+        if !system_parts.is_empty() {
+            messages.push(json!({
+                "role": "system",
+                "content": system_parts.join("\n\n"),
+            }));
+        }
         for instruction in &request.instructions {
+            if instruction.role == Role::System {
+                continue;
+            }
             let role = match instruction.role {
                 Role::Developer => "developer",
                 _ => "system",
@@ -202,7 +232,7 @@ impl FormatCodec for OpenAiChatCodec {
                 "content": text_from_blocks(&instruction.content, "\n\n"),
             }));
         }
-        for message in &request.messages {
+        for message in conversation {
             messages.extend(encode_message_to_openai(message, &mut diagnostics, policy)?);
         }
         body.insert("messages".to_string(), Value::Array(messages));

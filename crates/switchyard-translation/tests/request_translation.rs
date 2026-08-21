@@ -6,7 +6,8 @@
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_translation::{
-    LossyConversionPolicy, TranslationEngine, TranslationPolicy, WireFormat,
+    ContentBlock, InstructionBlock, LossyConversionPolicy, Role, TranslationEngine,
+    TranslationPolicy, WireFormat,
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -514,6 +515,115 @@ fn anthropic_parallel_multimodal_tool_results_preserve_order_and_policy() -> Tes
     };
 
     assert_eq!(error.kind(), "LossyConversion");
+    Ok(())
+}
+
+// Verifies an injected system instruction plus a client system message encode
+// as one leading system message: strict chat templates (e.g. Mistral-family)
+// reject requests carrying more than one.
+#[test]
+fn openai_chat_merges_injected_and_client_system_messages_into_one() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let body = json!({
+        "model": "agent",
+        "messages": [
+            {"role": "system", "content": "you are a coding agent"},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    let mut request = engine
+        .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+        .request;
+    // Mirrors the routing layer's per-target system prompt injection: a block
+    // ahead of the client's instructions, and no exact same-format replay.
+    request.instructions.insert(
+        0,
+        InstructionBlock {
+            role: Role::System,
+            content: vec![ContentBlock::Text {
+                text: "diagnose before you edit".to_string(),
+            }],
+        },
+    );
+    request.preservation.requests.clear();
+
+    let output = engine
+        .encode_request(WireFormat::OpenAiChat, &request, &policy)?
+        .body;
+
+    assert_eq!(
+        output["messages"],
+        json!([
+            {
+                "role": "system",
+                "content": "diagnose before you edit\n\nyou are a coding agent"
+            },
+            {"role": "user", "content": "hi"}
+        ])
+    );
+    Ok(())
+}
+
+// Verifies a leading system-role conversation message (Responses input can
+// carry one) joins the single leading system message instead of opening a
+// second one or degrading to a user turn.
+#[test]
+fn openai_chat_folds_a_leading_system_message_into_the_system_prompt() -> TestResult {
+    let engine = TranslationEngine::default();
+    let body = json!({
+        "model": "gpt-4",
+        "instructions": "Be brief.",
+        "input": [
+            {"type": "message", "role": "system", "content": "Answer in German."},
+            {"type": "message", "role": "user", "content": "hi"}
+        ]
+    });
+
+    let output = engine
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+
+    assert_eq!(
+        output["messages"],
+        json!([
+            {"role": "system", "content": "Be brief.\n\nAnswer in German."},
+            {"role": "user", "content": "hi"}
+        ])
+    );
+    Ok(())
+}
+
+// Verifies requests with zero or one system message encode exactly as before.
+#[test]
+fn openai_chat_leaves_zero_and_single_system_messages_unchanged() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    for messages in [
+        json!([{"role": "user", "content": "hi"}]),
+        json!([
+            {"role": "system", "content": "you are a coding agent"},
+            {"role": "user", "content": "hi"}
+        ]),
+    ] {
+        let body = json!({"model": "agent", "messages": messages});
+        let mut request = engine
+            .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+            .request;
+        request.preservation.requests.clear();
+
+        let output = engine
+            .encode_request(WireFormat::OpenAiChat, &request, &policy)?
+            .body;
+
+        assert_eq!(output["messages"], messages);
+    }
     Ok(())
 }
 
