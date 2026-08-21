@@ -50,7 +50,7 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           base=$(awk '/^\[workspace\.package\]/{f=1} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
           test -n "$base"
-          version="${base}+subnet$(git rev-list --count HEAD)"
+          version="${base}+subnet${GITHUB_RUN_NUMBER}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
           rm -rf dist
