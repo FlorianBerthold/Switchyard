@@ -12,8 +12,7 @@ use serde_json::Value;
 use switchyard_protocol::{ContentBlock, Message, ModelId, Role};
 
 use super::fall_through::{DefaultTarget, FallThrough};
-use super::util::DEFAULT_JUDGE_MAX_OUTPUT_TOKENS;
-use super::util::affinity::AffinityRouter;
+use super::util::affinity::{AffinityRouter, ClassifyTrigger};
 use super::util::classifier_contract::{
     ClassifierContract, ClassifierContractConfig, ClassifierResponseFormat,
 };
@@ -23,6 +22,7 @@ use super::util::llm_judge::{
     SerdeDecoder, StructuredJudge,
 };
 use super::util::target_selector::TargetSelectorPolicy;
+use super::util::{DEFAULT_JUDGE_MAX_OUTPUT_TOKENS, decisive};
 use crate::core::algorithm::{self, Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::state::{State, StateValue};
@@ -231,8 +231,8 @@ pub struct TaskClassifierConfig {
     /// Supported verdicts use `base_threshold`, uncertain and unmatched verdicts use one
     /// step, and unsupported verdicts use two steps.
     pub threshold_step: f64,
-    /// Enables session affinity before the judge-backed classifier.
-    pub session_affinity: bool,
+    /// How often the classifier re-decides this session's target.
+    pub classify_trigger: ClassifyTrigger,
     /// Uses the first user message as the SessionKey for sticky routing when session metadata is unavailable.
     pub message_hash_fallback: bool,
     /// Trailing conversation turns the judge sees on top of the client
@@ -256,7 +256,7 @@ struct TaskClassifierConfigWire {
     #[serde(default)]
     threshold_step: f64,
     #[serde(default)]
-    session_affinity: bool,
+    classify_trigger: ClassifyTrigger,
     #[serde(default)]
     message_hash_fallback: bool,
     #[serde(default)]
@@ -283,7 +283,7 @@ impl<'de> Deserialize<'de> for TaskClassifierConfig {
         Ok(Self {
             base_threshold: wire.base_threshold,
             threshold_step: wire.threshold_step,
-            session_affinity: wire.session_affinity,
+            classify_trigger: wire.classify_trigger,
             message_hash_fallback: wire.message_hash_fallback,
             recent_turn_window: wire.recent_turn_window,
             contract,
@@ -301,7 +301,7 @@ impl Default for TaskClassifierConfig {
         Self {
             base_threshold: 0.0,
             threshold_step: 0.0,
-            session_affinity: false,
+            classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
             contract: ClassifierContractConfig::default(),
@@ -342,9 +342,10 @@ impl TaskClassifierConfig {
                 message: "max_output_tokens must be at least 1".to_string(),
             });
         }
-        if self.message_hash_fallback && !self.session_affinity {
+        if self.message_hash_fallback && self.classify_trigger != ClassifyTrigger::NewSession {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires session_affinity".to_string(),
+                message: "message_hash_fallback requires classify_trigger = new_session"
+                    .to_string(),
             });
         }
         Ok(())
@@ -379,8 +380,8 @@ pub struct CustomClassifierConfig {
     pub response_schema: Value,
     /// Deterministic policy applied after the verdict passes schema validation.
     pub policy: CustomClassifierPolicy,
-    /// Enables session affinity before the judge-backed classifier.
-    pub session_affinity: bool,
+    /// How often the classifier re-decides this session's target.
+    pub classify_trigger: ClassifyTrigger,
     /// Uses the first user message when session metadata is unavailable.
     pub message_hash_fallback: bool,
     /// Trailing conversation turns shown to the classifier judge.
@@ -400,7 +401,7 @@ impl CustomClassifierConfig {
             prompt: prompt.into(),
             response_schema,
             policy,
-            session_affinity: false,
+            classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
@@ -413,9 +414,10 @@ impl CustomClassifierConfig {
                 message: "max_output_tokens must be at least 1".to_string(),
             });
         }
-        if self.message_hash_fallback && !self.session_affinity {
+        if self.message_hash_fallback && self.classify_trigger != ClassifyTrigger::NewSession {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires session_affinity".to_string(),
+                message: "message_hash_fallback requires classify_trigger = new_session"
+                    .to_string(),
             });
         }
         Ok(())
@@ -452,13 +454,6 @@ fn streak(state: &State) -> u32 {
         Some(StateValue::Count(n)) => *n,
         _ => 0,
     }
-}
-
-fn decisive(target: &ModelId) -> Classification {
-    Classification::Scores(vec![Score {
-        target: target.clone(),
-        confidence: 1.0,
-    }])
 }
 
 fn assistant_message(response: &AggLlmResponse) -> Message {
@@ -522,7 +517,7 @@ impl Classifier<State> for EscalationClassifier {
             "escalation classifier selected efficient tier"
         );
         let efficient_response = match driver
-            .call_model(request.clone(), vec![self.efficient.clone()], true)
+            .call_model(request.clone(), vec![self.efficient.clone()])
             .await
         {
             Ok(r) => r,
@@ -583,6 +578,24 @@ impl Classifier<State> for EscalationClassifier {
     }
 }
 
+/// Builds the affinity router a trigger calls for, if any.
+fn affinity_router(
+    trigger: ClassifyTrigger,
+    message_hash_fallback: bool,
+) -> Option<Arc<AffinityRouter>> {
+    let router = match trigger {
+        ClassifyTrigger::EveryRequest => return None,
+        ClassifyTrigger::NewSession => AffinityRouter::new(),
+        ClassifyTrigger::UserTurn => AffinityRouter::new().with_release_on_user_turn(),
+    };
+    let router = if message_hash_fallback {
+        router.with_message_hash_fallback()
+    } else {
+        router
+    };
+    Some(Arc::new(router))
+}
+
 /// Routes requests through a capability, escalation, or custom classifier mode.
 pub struct LlmTaskClassifier {
     route: FallThrough<State>,
@@ -592,11 +605,12 @@ pub struct LlmTaskClassifier {
 
 struct ClassifierRouteConfig {
     default_target: ModelId,
-    session_affinity: bool,
+    classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
 }
 
 /// Complete construction settings for one LLM classifier mode.
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum LlmClassifierConfig {
     /// Routes between efficient and capable targets from a task-level verdict.
@@ -686,7 +700,7 @@ impl LlmTaskClassifier {
         config.validate()?;
         let contract = Self::load_capability_contract(&config.contract)?;
         let targets = vec![efficient_target.clone(), capable_target.clone()];
-        let session_affinity = config.session_affinity;
+        let classify_trigger = config.classify_trigger;
         let message_hash_fallback = config.message_hash_fallback;
         let classifier = Arc::new(TaskClassifier {
             classifier: JudgeClassifier::new(
@@ -714,7 +728,7 @@ impl LlmTaskClassifier {
             inner,
             ClassifierRouteConfig {
                 default_target: classifier.capable_target.clone(),
-                session_affinity,
+                classify_trigger,
                 message_hash_fallback,
             },
         )
@@ -771,7 +785,7 @@ impl LlmTaskClassifier {
             prompt,
             response_schema,
             policy,
-            session_affinity,
+            classify_trigger,
             message_hash_fallback,
             recent_turn_window,
             max_output_tokens,
@@ -800,7 +814,7 @@ impl LlmTaskClassifier {
             classifier,
             ClassifierRouteConfig {
                 default_target: default_name,
-                session_affinity,
+                classify_trigger,
                 message_hash_fallback,
             },
         )
@@ -852,26 +866,21 @@ impl LlmTaskClassifier {
         config: ClassifierRouteConfig,
     ) -> Result<Self> {
         algorithm::ensure_model_is_target(&targets, &config.default_target)?;
-        if config.message_hash_fallback && !config.session_affinity {
+        if config.message_hash_fallback && config.classify_trigger != ClassifyTrigger::NewSession {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires session_affinity".to_string(),
+                message: "message_hash_fallback requires classify_trigger = new_session"
+                    .to_string(),
             });
         }
         // Affinity comes first so a retained assignment short-circuits the judge call.
-        // Note: when this classifier is embedded inside another cascade (e.g. StageRouter)
-        // the affinity processor never fires — only the inner score() is called.
         let mut route = FallThrough::<State>::new_with_state(targets).with_name(ALGORITHM_NAME);
-        if config.session_affinity {
-            let affinity = if config.message_hash_fallback {
-                AffinityRouter::new().with_message_hash_fallback()
-            } else {
-                AffinityRouter::new()
-            };
+        if let Some(affinity) =
+            affinity_router(config.classify_trigger, config.message_hash_fallback).as_ref()
+        {
             // Both roles must share one `Arc` so the classifier reads what the processor wrote.
-            let affinity = Arc::new(affinity);
             route = route
                 .with_processor(affinity.clone())
-                .with_classifier(affinity);
+                .with_classifier(affinity.clone());
         }
         let fallback = DefaultTarget::new(config.default_target);
         Ok(Self {
@@ -929,7 +938,11 @@ impl Algorithm for LlmTaskClassifier {
         "llm_task_classifier"
     }
 
-    async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<Response> {
+    async fn route(
+        self: Arc<Self>,
+        driver: Driver,
+        request: Request,
+    ) -> Result<crate::RoutingOutcome> {
         self.route.execute(driver, request).await
     }
 }
@@ -1123,12 +1136,10 @@ mod tests {
     async fn an_unreachable_judge_routes_capable_instead_of_failing_the_request() -> Result<()> {
         let router = router()?;
 
-        let (trace, response) = test_drive(router, classify_request(), unreachable_judge()).await?;
+        let (selected_model, response) =
+            test_drive(router, classify_request(), unreachable_judge()).await?;
 
-        assert_eq!(
-            trace.last().map(|d| d.selected_model_id().as_str()),
-            Some("capable")
-        );
+        assert_eq!(selected_model, "capable");
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),
             Some("answer from capable".to_string())
@@ -1203,14 +1214,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classifier_config_enables_session_affinity() -> Result<()> {
+    async fn classifier_config_enables_new_session_trigger() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
             judge_target: ModelId::from("judge"),
             efficient_target: ModelId::from("efficient"),
             capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
-                session_affinity: true,
+                classify_trigger: ClassifyTrigger::NewSession,
                 ..test_config(TEST_THRESHOLD)
             },
         })?);
@@ -1231,7 +1242,7 @@ mod tests {
             efficient_target: ModelId::from("efficient"),
             capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
-                session_affinity: true,
+                classify_trigger: ClassifyTrigger::NewSession,
                 message_hash_fallback: true,
                 recent_turn_window: None,
                 ..test_config(TEST_THRESHOLD)
@@ -1813,14 +1824,11 @@ mod tests {
         let model = Queue::new(["efficient answer"]);
         let router = escalation_router()?;
 
-        let (trace, response) =
+        let (selected_model, response) =
             test_drive(router, classify_request(), queued(model, judge)).await?;
 
         // The efficient model is the serving target, and the response comes from its call.
-        assert_eq!(
-            trace.last().map(|d| d.selected_model_id().as_str()),
-            Some("efficient")
-        );
+        assert_eq!(selected_model, "efficient");
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),
             Some("efficient answer".to_string())
@@ -1859,13 +1867,10 @@ mod tests {
         let model = Queue::new(["efficient draft", "capable answer"]);
         let router = escalation_router()?;
 
-        let (trace, response) =
+        let (selected_model, response) =
             test_drive(router, classify_request(), queued(model, judge)).await?;
 
-        assert_eq!(
-            trace.last().map(|d| d.selected_model_id().as_str()),
-            Some("capable")
-        );
+        assert_eq!(selected_model, "capable");
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),
             Some("capable answer".to_string())
@@ -1888,12 +1893,10 @@ mod tests {
             queued(Arc::clone(&model), Arc::clone(&judge)),
         )
         .await?;
-        let (trace, _) = test_drive(router.clone(), session_request, queued(model, judge)).await?;
+        let (selected_model, _) =
+            test_drive(router.clone(), session_request, queued(model, judge)).await?;
 
-        assert_eq!(
-            trace.last().map(|d| d.selected_model_id().as_str()),
-            Some("capable")
-        );
+        assert_eq!(selected_model, "capable");
         Ok(())
     }
 
@@ -1916,12 +1919,9 @@ mod tests {
             }
         };
 
-        let (trace, response) = test_drive(router, classify_request(), serve).await?;
+        let (selected_model, response) = test_drive(router, classify_request(), serve).await?;
 
-        assert_eq!(
-            trace.last().map(|d| d.selected_model_id().as_str()),
-            Some("capable")
-        );
+        assert_eq!(selected_model, "capable");
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),
             Some("capable answer".to_string())

@@ -9,10 +9,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use libsy::{
-    Algorithm, ClassifierContractConfig, ClassifierResponseFormat, CustomClassifierConfig,
-    CustomClassifierPolicy, EscalationJudgeConfig, HandoffNoteConfig, LlmClassifierConfig,
-    LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random, StageRouter,
-    StageRouterConfig, TargetPrompts, TaskClassifierConfig,
+    AdvisorGate, AdvisorGateConfig, Algorithm, ClassifierContractConfig, ClassifierResponseFormat,
+    ClassifyTrigger, CustomClassifierConfig, CustomClassifierPolicy, EscalationJudgeConfig,
+    GateTrigger, HandoffNoteConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop,
+    Passthrough, PickerMode, Random, StageRouter, StageRouterConfig, SubagentRouter,
+    SubagentRouterConfig, TargetPrompts, TaskClassifierConfig,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,7 +21,7 @@ use switchyard_llm_client::{
     Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
     TranslatingLlmClient,
 };
-use switchyard_protocol::{ModelId, RoutedLlmClient};
+use switchyard_protocol::{ModelId, RoutedLlmClient, WireFormat};
 
 use crate::{
     CallerAuthKind, CountTokensTarget, ModelCapabilities, ServerError, ServerResult, ServerState,
@@ -44,22 +45,31 @@ pub fn load_server_state(path: impl AsRef<Path>) -> ServerResult<ServerState> {
 }
 
 fn server_state_from_toml(toml: &str) -> ServerResult<ServerState> {
-    let config: ServerConfig = toml::from_str(toml)
-        .map_err(|error| ServerError::new(format!("failed to parse TOML: {error}")))?;
-    config.build()
+    let config: Arc<ServerConfig> = Arc::new(
+        toml::from_str(toml)
+            .map_err(|error| ServerError::new(format!("failed to parse TOML: {error}")))?,
+    );
+    let state = config.build()?;
+    Ok(state.with_config(config))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServerConfig {
+pub(crate) struct ServerConfig {
     schema_version: u32,
     #[serde(default)]
-    llm_clients: BTreeMap<String, LlmClientConfig>,
-    targets: BTreeMap<String, TargetConfig>,
+    pub(crate) llm_clients: BTreeMap<String, LlmClientConfig>,
+    pub(crate) targets: BTreeMap<String, TargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
 }
 
 impl ServerConfig {
+    pub(crate) fn routing_target_names(&self, route_name: &str) -> Option<Vec<&str>> {
+        self.routes
+            .get(route_name)
+            .map(RouteConfig::routing_target_names)
+    }
+
     fn build(&self) -> ServerResult<ServerState> {
         if self.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(ServerError::new(format!(
@@ -94,6 +104,11 @@ impl ServerConfig {
         for (route_name, config) in &self.routes {
             validate_value("route name", route_name)?;
             validate_value(&format!("route {route_name} id"), config.id())?;
+            for target_name in config.callable_target_names() {
+                self.targets.get(target_name).ok_or_else(|| {
+                    ServerError::new(format!("route references unknown target {target_name}"))
+                })?;
+            }
             let capabilities = config.capabilities();
             if capabilities.context_window == Some(0) {
                 return Err(ServerError::new(format!(
@@ -110,6 +125,7 @@ impl ServerConfig {
                 caller_auth,
                 capabilities,
                 count_tokens_target,
+                Some(route_name.clone()),
             ));
         }
         ServerState::new_with_capabilities(routes)
@@ -122,8 +138,10 @@ impl ServerConfig {
             .map(|name| (name.clone(), Vec::new()))
             .collect::<BTreeMap<String, Vec<ModelConfig>>>();
 
-        for name in self.llm_clients.keys() {
+        // Validate every declared client even when no target currently references it.
+        for (name, client_config) in &self.llm_clients {
             validate_value("llm client name", name)?;
+            build_backend(name, client_config, &BTreeMap::new())?;
         }
         for (target_name, target) in &self.targets {
             let client_config = self.llm_clients.get(&target.llm_client).ok_or_else(|| {
@@ -244,11 +262,42 @@ fn count_tokens_priority(target_name: &str, model_id: &ModelId) -> usize {
         .unwrap_or(3)
 }
 
+/// A client endpoint, parsed when the config loads rather than checked afterwards.
+///
+/// Holding a `HttpBaseUrl` is proof the value is an absolute HTTP(S) URL, so no
+/// later stage has to re-check it or can forget to.
+#[derive(Clone, Debug)]
+pub(crate) struct HttpBaseUrl(reqwest::Url);
+
+impl HttpBaseUrl {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<'de> Deserialize<'de> for HttpBaseUrl {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let url = reqwest::Url::parse(raw.trim()).map_err(|error| {
+            serde::de::Error::custom(format!("base_url must be an absolute HTTP(S) URL: {error}"))
+        })?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(serde::de::Error::custom(
+                "base_url must be an absolute HTTP(S) URL",
+            ));
+        }
+        Ok(Self(url))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LlmClientConfig {
-    format: ClientFormat,
-    base_url: String,
+pub(crate) struct LlmClientConfig {
+    pub(crate) format: ClientFormat,
+    pub(crate) base_url: HttpBaseUrl,
     api_key_env: Option<String>,
     #[serde(default)]
     forward_auth: bool,
@@ -260,15 +309,15 @@ struct LlmClientConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TargetConfig {
-    id: ModelId,
-    llm_client: String,
+pub(crate) struct TargetConfig {
+    pub(crate) id: ModelId,
+    pub(crate) llm_client: String,
     #[serde(default)]
-    extra_body: BTreeMap<String, Value>,
+    pub(crate) extra_body: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
-enum ClientFormat {
+pub(crate) enum ClientFormat {
     #[serde(rename = "openai_chat")]
     OpenAiChat,
     #[serde(rename = "openai_responses")]
@@ -278,6 +327,14 @@ enum ClientFormat {
 }
 
 impl ClientFormat {
+    pub(crate) const fn wire_format(self) -> WireFormat {
+        match self {
+            Self::OpenAiChat => WireFormat::OpenAiChat,
+            Self::OpenAiResponses => WireFormat::OpenAiResponses,
+            Self::AnthropicMessages => WireFormat::AnthropicMessages,
+        }
+    }
+
     const fn caller_auth_kind(self) -> CallerAuthKind {
         match self {
             Self::AnthropicMessages => CallerAuthKind::Anthropic,
@@ -321,7 +378,7 @@ struct CapabilityClassifierRouteConfig {
     weak_target: String,
     base_threshold: f64,
     threshold_step: f64,
-    session_affinity: bool,
+    classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
     prompt: Option<String>,
@@ -341,15 +398,67 @@ struct EscalationClassifierRouteConfig {
 
 #[derive(Debug)]
 struct CustomClassifierRouteConfig {
+    classifier_target: String,
     targets: Vec<String>,
     default_target: String,
     prompt: String,
     response_schema: String,
     policy: ClassifierPolicyConfig,
-    session_affinity: bool,
+    classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
     max_output_tokens: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LlmClassifierRouteConfig {
+    classifier_target: String,
+    mode: Option<ClassifierMode>,
+    strong_target: Option<String>,
+    weak_target: Option<String>,
+    base_threshold: Option<f64>,
+    threshold_step: Option<f64>,
+    classify_trigger: ClassifyTrigger,
+    message_hash_fallback: bool,
+    recent_turn_window: Option<usize>,
+    prompt: Option<String>,
+    response_format_type: ClassifierResponseFormat,
+    #[serde(default = "default_classifier_max_output_tokens")]
+    max_output_tokens: u64,
+    escalation: Option<EscalationJudgeConfig>,
+    targets: Option<Vec<String>>,
+    default_target: Option<String>,
+    response_schema: Option<String>,
+    policy: Option<ClassifierPolicyConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum SubagentRouteConfig {
+    Passthrough { target: String },
+    LlmClassifier(Box<LlmClassifierRouteConfig>),
+}
+
+impl SubagentRouteConfig {
+    fn routing_target_names(&self) -> Vec<&str> {
+        match self {
+            Self::Passthrough { target } => vec![target],
+            Self::LlmClassifier(classifier) => classifier
+                .targets
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    fn classifier_target_name(&self) -> Option<&str> {
+        match self {
+            Self::LlmClassifier(classifier) => Some(&classifier.classifier_target),
+            Self::Passthrough { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +494,8 @@ enum RouteConfig {
         #[serde(default)]
         reasoning: Option<bool>,
         target: String,
+        #[serde(default)]
+        subagents: Option<SubagentRouteConfig>,
     },
     LlmClassifier {
         id: ModelId,
@@ -394,39 +505,8 @@ enum RouteConfig {
         tool_calling: Option<bool>,
         #[serde(default)]
         reasoning: Option<bool>,
-        classifier_target: String,
-        #[serde(default)]
-        mode: Option<ClassifierMode>,
-        #[serde(default)]
-        strong_target: Option<String>,
-        #[serde(default)]
-        weak_target: Option<String>,
-        #[serde(default)]
-        base_threshold: Option<f64>,
-        #[serde(default)]
-        threshold_step: Option<f64>,
-        #[serde(default)]
-        session_affinity: bool,
-        #[serde(default)]
-        message_hash_fallback: bool,
-        #[serde(default)]
-        recent_turn_window: Option<usize>,
-        #[serde(default)]
-        prompt: Option<String>,
-        #[serde(default)]
-        response_format_type: ClassifierResponseFormat,
-        #[serde(default = "default_classifier_max_output_tokens")]
-        max_output_tokens: u64,
-        #[serde(default)]
-        escalation: Option<EscalationJudgeConfig>,
-        #[serde(default)]
-        targets: Option<Vec<String>>,
-        #[serde(default)]
-        default_target: Option<String>,
-        #[serde(default)]
-        response_schema: Option<String>,
-        #[serde(default)]
-        policy: Option<ClassifierPolicyConfig>,
+        #[serde(flatten)]
+        config: LlmClassifierRouteConfig,
     },
     StageRouter {
         id: ModelId,
@@ -455,7 +535,57 @@ enum RouteConfig {
         /// Capability judge consulted on turns the signals leave undecided.
         #[serde(default)]
         classifier: Option<StageClassifierConfig>,
+        /// Optional routing applied only to delegated sub-agent work.
+        #[serde(default)]
+        subagents: Option<SubagentRouteConfig>,
     },
+    Advisor {
+        id: ModelId,
+        #[serde(default)]
+        context_window: Option<u32>,
+        #[serde(default)]
+        tool_calling: Option<bool>,
+        #[serde(default)]
+        reasoning: Option<bool>,
+        /// Serves every client-visible turn; also the count_tokens target.
+        executor_target: String,
+        /// Reviews the executor's first terminal turn. Judge-only, never a
+        /// routing destination.
+        advisor_target: String,
+        #[serde(default)]
+        reviewer_system_prompt: Option<String>,
+        #[serde(default)]
+        redo_feedback_prefix: Option<String>,
+        #[serde(default)]
+        gate_trigger: AdvisorTriggerConfig,
+        #[serde(default)]
+        gate_trigger_pattern: Option<String>,
+        #[serde(default = "default_max_reviews")]
+        max_reviews: u32,
+        #[serde(default)]
+        gate_stall_turns: u32,
+        #[serde(default)]
+        gate_min_tool_results: u32,
+        #[serde(default = "default_advisor_max_tokens")]
+        advisor_max_tokens: u64,
+        #[serde(default)]
+        advisor_temperature: Option<f64>,
+        #[serde(default = "default_transcript_max_chars")]
+        transcript_max_chars: usize,
+        #[serde(default = "default_fail_open")]
+        fail_open: bool,
+    },
+}
+
+/// What fires an advisor route's review.
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum AdvisorTriggerConfig {
+    /// The executor's first turn without tool calls.
+    #[default]
+    NoToolCall,
+    /// The first turn whose text matches `gate_trigger_pattern`.
+    Pattern,
 }
 
 /// The judge a `stage_router` route falls through to, and how it routes.
@@ -468,7 +598,7 @@ struct StageClassifierConfig {
     #[serde(default)]
     threshold_step: f64,
     #[serde(default)]
-    session_affinity: bool,
+    classify_trigger: ClassifyTrigger,
     #[serde(default)]
     message_hash_fallback: bool,
     #[serde(default)]
@@ -486,7 +616,7 @@ impl StageClassifierConfig {
         TaskClassifierConfig {
             base_threshold: self.base_threshold,
             threshold_step: self.threshold_step,
-            session_affinity: self.session_affinity,
+            classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
             contract: classifier_contract(self.prompt.as_deref())
@@ -504,7 +634,8 @@ impl RouteConfig {
             | Random { id, .. }
             | LlmClassifier { id, .. }
             | Passthrough { id, .. }
-            | StageRouter { id, .. } => id,
+            | StageRouter { id, .. }
+            | Advisor { id, .. } => id,
         }
     }
 
@@ -513,36 +644,58 @@ impl RouteConfig {
         match self {
             Self::Noop { .. } => Vec::new(),
             Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
-            Self::Passthrough { target, .. } => vec![target],
-            Self::LlmClassifier {
-                mode,
-                strong_target,
-                weak_target,
-                escalation,
-                targets,
-                ..
-            } => match mode.unwrap_or(if escalation.is_some() {
-                ClassifierMode::Escalation
-            } else {
-                ClassifierMode::Capability
-            }) {
-                ClassifierMode::Capability => weak_target
-                    .iter()
-                    .chain(strong_target)
-                    .map(String::as_str)
-                    .collect(),
-                ClassifierMode::Escalation => strong_target
-                    .iter()
-                    .chain(weak_target)
-                    .map(String::as_str)
-                    .collect(),
-                ClassifierMode::Custom => targets.iter().flatten().map(String::as_str).collect(),
-            },
+            Self::Passthrough {
+                target, subagents, ..
+            } => {
+                let mut names = vec![target.as_str()];
+                if let Some(subagents) = subagents {
+                    names.extend(subagents.routing_target_names());
+                }
+                names
+            }
+            Self::LlmClassifier { config, .. } => {
+                match config.mode.unwrap_or(if config.escalation.is_some() {
+                    ClassifierMode::Escalation
+                } else {
+                    ClassifierMode::Capability
+                }) {
+                    ClassifierMode::Capability => config
+                        .weak_target
+                        .iter()
+                        .chain(&config.strong_target)
+                        .map(String::as_str)
+                        .collect(),
+                    ClassifierMode::Escalation => config
+                        .strong_target
+                        .iter()
+                        .chain(&config.weak_target)
+                        .map(String::as_str)
+                        .collect(),
+                    ClassifierMode::Custom => config
+                        .targets
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect(),
+                }
+            }
             Self::StageRouter {
                 capable_target,
                 efficient_target,
+                subagents,
                 ..
-            } => vec![capable_target, efficient_target],
+            } => {
+                let mut names = vec![capable_target.as_str(), efficient_target.as_str()];
+                if let Some(subagents) = subagents {
+                    names.extend(subagents.routing_target_names());
+                }
+                names
+            }
+            // The advisor is judge-only: reviews go through its own client,
+            // so it is not a completion (or count_tokens) destination.
+            Self::Advisor {
+                executor_target, ..
+            } => vec![executor_target],
         }
     }
 
@@ -553,13 +706,24 @@ impl RouteConfig {
     fn callable_target_names(&self) -> Vec<&str> {
         let mut names = self.routing_target_names();
         match self {
-            Self::LlmClassifier {
-                classifier_target, ..
-            } => names.push(classifier_target),
-            Self::StageRouter {
-                classifier: Some(classifier),
+            Self::LlmClassifier { config, .. } => names.push(&config.classifier_target),
+            Self::Passthrough {
+                subagents: Some(subagents),
                 ..
-            } => names.push(&classifier.target),
+            } => names.extend(subagents.classifier_target_name()),
+            Self::StageRouter {
+                classifier,
+                subagents,
+                ..
+            } => {
+                if let Some(classifier) = classifier {
+                    names.push(&classifier.target);
+                }
+                if let Some(subagents) = subagents {
+                    names.extend(subagents.classifier_target_name());
+                }
+            }
+            Self::Advisor { advisor_target, .. } => names.push(advisor_target),
             _ => {}
         }
         names
@@ -597,6 +761,12 @@ impl RouteConfig {
                 tool_calling,
                 reasoning,
                 ..
+            }
+            | Advisor {
+                context_window,
+                tool_calling,
+                reasoning,
+                ..
             } => ModelCapabilities {
                 context_window: *context_window,
                 tool_calling: *tool_calling,
@@ -604,15 +774,18 @@ impl RouteConfig {
             },
         }
     }
+}
 
+impl LlmClassifierRouteConfig {
     fn classifier_mode(&self, route_name: &str) -> ServerResult<LlmClassifierModeConfig> {
-        let Self::LlmClassifier {
+        let Self {
+            classifier_target,
             mode,
             strong_target,
             weak_target,
             base_threshold,
             threshold_step,
-            session_affinity,
+            classify_trigger,
             message_hash_fallback,
             recent_turn_window,
             prompt,
@@ -623,11 +796,7 @@ impl RouteConfig {
             default_target,
             response_schema,
             policy,
-            ..
-        } = self
-        else {
-            return Err(ServerError::new("route is not an llm_classifier"));
-        };
+        } = self;
 
         let selected_mode = match (mode, escalation.is_some()) {
             (Some(mode), _) => *mode,
@@ -670,7 +839,7 @@ impl RouteConfig {
                             base_threshold,
                         )?,
                         threshold_step: threshold_step.unwrap_or_default(),
-                        session_affinity: *session_affinity,
+                        classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
                         prompt: prompt.clone(),
@@ -688,10 +857,14 @@ impl RouteConfig {
                     response_schema,
                     policy,
                 )?;
+                if *classify_trigger != ClassifyTrigger::EveryRequest {
+                    return Err(ServerError::new(format!(
+                        "llm_classifier route {route_name} mode escalation cannot use classify_trigger"
+                    )));
+                }
                 if mode.is_some()
                     && (base_threshold.is_some()
                         || threshold_step.is_some()
-                        || *session_affinity
                         || *message_hash_fallback
                         || recent_turn_window.is_some())
                 {
@@ -732,6 +905,7 @@ impl RouteConfig {
                 }
                 Ok(LlmClassifierModeConfig::Custom(
                     CustomClassifierRouteConfig {
+                        classifier_target: classifier_target.clone(),
                         targets: required_classifier_field(route_name, "targets", targets)?,
                         default_target: required_classifier_field(
                             route_name,
@@ -745,7 +919,7 @@ impl RouteConfig {
                             response_schema,
                         )?,
                         policy: required_classifier_field(route_name, "policy", policy)?,
-                        session_affinity: *session_affinity,
+                        classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
                         max_output_tokens: *max_output_tokens,
@@ -799,12 +973,6 @@ fn build_backend(
     config: &LlmClientConfig,
     extra_body: &BTreeMap<String, Value>,
 ) -> ServerResult<Backend> {
-    let base_url = config.base_url.trim();
-    if base_url.is_empty() {
-        return Err(ServerError::new(format!(
-            "llm client {client_name} base_url must not be empty"
-        )));
-    }
     if config.max_retries > MAX_CONFIGURED_RETRIES {
         return Err(ServerError::new(format!(
             "llm client {client_name} max_retries must be at most {MAX_CONFIGURED_RETRIES}"
@@ -838,22 +1006,117 @@ fn build_backend(
         })
         .transpose()?;
     let http = HttpBackendConfig {
-        base_url: base_url.to_string(),
+        base_url: config.base_url.as_str().to_string(),
         api_key,
         forward_auth: config.forward_auth,
         extra_headers: config.extra_headers.clone(),
         extra_body: extra_body.clone(),
         max_retries: config.max_retries,
     };
-    Ok(match config.format {
+    let backend = match config.format {
         ClientFormat::OpenAiChat => Backend::OpenAiChat(http),
         ClientFormat::OpenAiResponses => Backend::OpenAiResponses(http),
         ClientFormat::AnthropicMessages => Backend::Anthropic(http),
-    })
+    };
+    Ok(backend)
 }
 
 const fn default_max_retries() -> u32 {
     DEFAULT_MAX_RETRIES
+}
+
+// Resolve nested policy once so every supported parent builds the same child route.
+fn build_subagent_router_config(
+    route_name: &str,
+    config: &SubagentRouteConfig,
+    targets: &BTreeMap<String, ModelId>,
+) -> ServerResult<SubagentRouterConfig> {
+    match config {
+        SubagentRouteConfig::Passthrough { target } => Ok(SubagentRouterConfig::fixed_target(
+            resolve_target_model_id(route_name, target, targets)?,
+        )),
+        SubagentRouteConfig::LlmClassifier(config) => {
+            let LlmClassifierModeConfig::Custom(config) = config.classifier_mode(route_name)?
+            else {
+                return Err(ServerError::new(format!(
+                    "route {route_name}: subagents llm_classifier only supports mode custom"
+                )));
+            };
+            let judge_target =
+                resolve_target_model_id(route_name, &config.classifier_target, targets)?;
+            let resolved_targets = config
+                .targets
+                .iter()
+                .map(|name| {
+                    resolve_target_model_id(route_name, name, targets)
+                        .map(|target| (name.clone(), target))
+                })
+                .collect::<ServerResult<Vec<_>>>()?;
+            let default_target = resolved_targets
+                .iter()
+                .find(|(name, _)| *name == config.default_target)
+                .map(|(_, target)| target.clone())
+                .ok_or_else(|| {
+                    ServerError::new(format!(
+                        "route {route_name}: subagents llm_classifier default_target {:?} must be one of its configured targets",
+                        config.default_target
+                    ))
+                })?;
+            let response_schema =
+                serde_json::from_str(&config.response_schema).map_err(|error| {
+                    ServerError::new(format!(
+                        "route {route_name}: subagents llm_classifier response_schema is invalid JSON: {error}"
+                    ))
+                })?;
+            let mut classifier_config = CustomClassifierConfig::new(
+                config.prompt,
+                response_schema,
+                config.policy.into_libsy(),
+            );
+            classifier_config.recent_turn_window = config.recent_turn_window;
+            classifier_config.max_output_tokens = config.max_output_tokens;
+            let subagent_targets = resolved_targets
+                .iter()
+                .map(|(_, target)| target.clone())
+                .collect();
+            let classifier = Arc::new(
+                LlmTaskClassifier::new(LlmClassifierConfig::Custom {
+                    judge_target,
+                    targets: resolved_targets,
+                    default_target: config.default_target,
+                    config: classifier_config,
+                })
+                .map_err(|error| {
+                    ServerError::new(format!(
+                        "route {route_name}: subagents llm_classifier: {error}"
+                    ))
+                })?,
+            );
+            Ok(SubagentRouterConfig {
+                targets: subagent_targets,
+                classifier,
+                default_target,
+                classify_trigger: config.classify_trigger,
+                message_hash_fallback: config.message_hash_fallback,
+            })
+        }
+    }
+}
+
+fn attach_subagent_router(
+    route_name: &str,
+    parent: Arc<dyn Algorithm>,
+    config: Option<&SubagentRouteConfig>,
+    targets: &BTreeMap<String, ModelId>,
+) -> ServerResult<Arc<dyn Algorithm>> {
+    let Some(config) = config else {
+        return Ok(parent);
+    };
+    let config = build_subagent_router_config(route_name, config, targets)?;
+    let algorithm = SubagentRouter::new(parent, config).map_err(|error| {
+        ServerError::new(format!("route {route_name}: subagent routing: {error}"))
+    })?;
+    Ok(Arc::new(algorithm))
 }
 
 fn build_algorithm(
@@ -875,15 +1138,21 @@ fn build_algorithm(
                 .map_err(|error| ServerError::new(format!("random route {route_name}: {error}")))?;
             Ok(Arc::new(algorithm))
         }
-        RouteConfig::Passthrough { target, .. } => {
-            let target = resolve_target_model_id(route_name, target, targets)?;
-            Ok(Arc::new(Passthrough::new(target)))
+        RouteConfig::Passthrough {
+            target, subagents, ..
+        } => {
+            let parent_target = resolve_target_model_id(route_name, target, targets)?;
+            let algorithm = Passthrough::new(parent_target);
+            let parent: Arc<dyn Algorithm> = Arc::new(algorithm);
+            attach_subagent_router(route_name, parent, subagents.as_ref(), targets)
         }
         RouteConfig::LlmClassifier {
-            classifier_target, ..
+            config: classifier_config,
+            ..
         } => {
-            let classifier = resolve_target_model_id(route_name, classifier_target, targets)?;
-            let mode = config.classifier_mode(route_name)?;
+            let classifier =
+                resolve_target_model_id(route_name, &classifier_config.classifier_target, targets)?;
+            let mode = classifier_config.classifier_mode(route_name)?;
             let algorithm = match mode {
                 LlmClassifierModeConfig::Capability(config) => {
                     let strong =
@@ -892,7 +1161,7 @@ fn build_algorithm(
                     let classifier_config = TaskClassifierConfig {
                         base_threshold: config.base_threshold,
                         threshold_step: config.threshold_step,
-                        session_affinity: config.session_affinity,
+                        classify_trigger: config.classify_trigger,
                         message_hash_fallback: config.message_hash_fallback,
                         recent_turn_window: config.recent_turn_window,
                         contract: classifier_contract(config.prompt.as_deref())
@@ -941,7 +1210,7 @@ fn build_algorithm(
                         response_schema,
                         config.policy.into_libsy(),
                     );
-                    classifier_config.session_affinity = config.session_affinity;
+                    classifier_config.classify_trigger = config.classify_trigger;
                     classifier_config.message_hash_fallback = config.message_hash_fallback;
                     classifier_config.recent_turn_window = config.recent_turn_window;
                     classifier_config.max_output_tokens = config.max_output_tokens;
@@ -968,6 +1237,7 @@ fn build_algorithm(
             capable_system_prompt,
             efficient_system_prompt,
             classifier,
+            subagents,
             ..
         } => {
             if matches!(picker, PickerMode::CapableFirst) {
@@ -1002,9 +1272,77 @@ fn build_algorithm(
             let algorithm = StageRouter::new(capable, efficient, config).map_err(|error| {
                 ServerError::new(format!("stage_router route {route_name}: {error}"))
             })?;
+            let parent: Arc<dyn Algorithm> = Arc::new(algorithm);
+            attach_subagent_router(route_name, parent, subagents.as_ref(), targets)
+        }
+        RouteConfig::Advisor {
+            executor_target,
+            advisor_target,
+            reviewer_system_prompt,
+            redo_feedback_prefix,
+            gate_trigger,
+            gate_trigger_pattern,
+            max_reviews,
+            gate_stall_turns,
+            gate_min_tool_results,
+            advisor_max_tokens,
+            advisor_temperature,
+            transcript_max_chars,
+            fail_open,
+            ..
+        } => {
+            let executor = resolve_target_model_id(route_name, executor_target, targets)?;
+            let advisor = resolve_target_model_id(route_name, advisor_target, targets)?;
+            // A pattern set under the default trigger would be silently
+            // ignored; reject the misconfiguration instead.
+            if *gate_trigger == AdvisorTriggerConfig::NoToolCall && gate_trigger_pattern.is_some() {
+                return Err(ServerError::new(format!(
+                    "advisor route {route_name}: gate_trigger_pattern requires \
+                     gate_trigger = \"pattern\""
+                )));
+            }
+            let mut config = AdvisorGateConfig::default();
+            if let Some(prompt) = reviewer_system_prompt {
+                config.reviewer_system_prompt = prompt.clone();
+            }
+            if let Some(prefix) = redo_feedback_prefix {
+                config.redo_feedback_prefix = prefix.clone();
+            }
+            config.gate_trigger = match gate_trigger {
+                AdvisorTriggerConfig::NoToolCall => GateTrigger::NoToolCall,
+                AdvisorTriggerConfig::Pattern => {
+                    GateTrigger::Pattern(gate_trigger_pattern.clone().unwrap_or_default())
+                }
+            };
+            config.max_reviews = *max_reviews;
+            config.gate_stall_turns = *gate_stall_turns;
+            config.gate_min_tool_results = *gate_min_tool_results;
+            config.advisor_max_tokens = *advisor_max_tokens;
+            config.advisor_temperature = *advisor_temperature;
+            config.transcript_max_chars = *transcript_max_chars;
+            config.fail_open = *fail_open;
+            let algorithm = AdvisorGate::new(executor, advisor, config).map_err(|error| {
+                ServerError::new(format!("advisor route {route_name}: {error}"))
+            })?;
             Ok(Arc::new(algorithm))
         }
     }
+}
+
+const fn default_max_reviews() -> u32 {
+    1
+}
+
+const fn default_advisor_max_tokens() -> u64 {
+    2048
+}
+
+const fn default_transcript_max_chars() -> usize {
+    200_000
+}
+
+const fn default_fail_open() -> bool {
+    true
 }
 
 fn classifier_contract(prompt: Option<&str>) -> ClassifierContractConfig {
@@ -1128,6 +1466,50 @@ target = "weak"
         }
     }
 
+    fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
+        let mut configured = config.to_string();
+        configured.push_str(&format!("\n[routes.{route}.subagents]\n"));
+        configured.push_str(
+            r#"type = "llm_classifier"
+mode = "custom"
+classifier_target = "classifier"
+targets = ["strong", "weak"]
+default_target = "weak"
+prompt = "Select a target for this delegated task."
+response_schema = '{"type":"object","properties":{"target":{"type":"string","enum":["strong","weak"]}},"required":["target"],"additionalProperties":false}'
+policy = { type = "target_selector", selector = "/target" }
+classify_trigger = "new_session""#,
+        );
+        configured.push_str(extra);
+        configured
+    }
+
+    fn with_subagent_passthrough(config: &str, route: &str) -> String {
+        format!("{config}\n[routes.{route}.subagents]\ntype = \"passthrough\"\ntarget = \"strong\"")
+    }
+
+    fn stage_config() -> String {
+        format!(
+            r#"{VALID_CONFIG}
+[targets.stage_judge]
+id = "stage-judge/model"
+llm_client = "primary"
+
+[routes.stage]
+id = "switchyard/stage"
+type = "stage_router"
+capable_target = "strong"
+efficient_target = "weak"
+picker = "efficient_first"
+confidence_threshold = 1.0
+
+[routes.stage.classifier]
+target = "stage_judge"
+base_threshold = 0.5
+"#
+        )
+    }
+
     #[test]
     fn builds_all_supported_algorithm_types() -> ServerResult<()> {
         let state = server_state_from_toml(VALID_CONFIG)?;
@@ -1142,6 +1524,46 @@ target = "weak"
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn passthrough_and_stage_accept_subagent_routing() -> ServerResult<()> {
+        let stage = stage_config();
+        let stage_with_classifier = with_subagent_llm_classifier(&stage, "stage", "");
+        let parsed: ServerConfig = toml::from_str(&stage_with_classifier)
+            .map_err(|error| ServerError::new(format!("failed to parse stage config: {error}")))?;
+        let Some(stage_route) = parsed.routes.get("stage") else {
+            return Err(ServerError::new("stage route is missing"));
+        };
+        let callable_targets = stage_route.callable_target_names();
+        for expected in ["strong", "weak", "stage_judge", "classifier"] {
+            assert!(callable_targets.contains(&expected));
+        }
+
+        for configured in [
+            with_subagent_llm_classifier(VALID_CONFIG, "passthrough", ""),
+            with_subagent_passthrough(VALID_CONFIG, "passthrough"),
+            stage_with_classifier,
+            with_subagent_passthrough(&stage, "stage"),
+        ] {
+            server_state_from_toml(&configured)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_unreferenced_llm_client() {
+        let invalid = format!(
+            "{VALID_CONFIG}\n\
+             [llm_clients.unused]\n\
+             format = \"openai_chat\"\n\
+             base_url = \"not a url\"\n"
+        );
+        let message = error_message(&invalid);
+        assert!(
+            message.contains("base_url must be an absolute HTTP(S) URL"),
+            "unexpected error: {message}"
+        );
     }
 
     #[test]
@@ -1321,6 +1743,24 @@ classifier_magic = true
                 "base_threshold must be between 0 and 1",
             ),
             (
+                VALID_CONFIG.replace("classifier_target = \"classifier\"\n", ""),
+                "route references unknown target",
+            ),
+            (
+                VALID_CONFIG.replace(
+                    "classifier_target = \"classifier\"",
+                    "classifier_target = \"\"",
+                ),
+                "route references unknown target",
+            ),
+            (
+                VALID_CONFIG.replace(
+                    "classifier_target = \"classifier\"",
+                    "classifier_target = \"   \"",
+                ),
+                "route references unknown target",
+            ),
+            (
                 VALID_CONFIG.replace(
                     "base_threshold = 0.5",
                     "base_threshold = 0.5\nthreshold_step = -0.1",
@@ -1346,7 +1786,27 @@ classifier_magic = true
                     "base_threshold = 0.5",
                     "base_threshold = 0.5\nmessage_hash_fallback = true",
                 ),
-                "message_hash_fallback requires session_affinity",
+                "message_hash_fallback requires classify_trigger = new_session",
+            ),
+            (
+                with_subagent_llm_classifier(
+                    VALID_CONFIG,
+                    "passthrough",
+                    "\nmessage_hash_fallback = true",
+                ),
+                "cannot use message_hash_fallback",
+            ),
+            (
+                with_subagent_llm_classifier(VALID_CONFIG, "passthrough", "")
+                    .replace("mode = \"custom\"", "mode = \"capability\""),
+                "mode capability cannot use custom classifier fields",
+            ),
+            (
+                VALID_CONFIG.replace(
+                    "base_threshold = 0.5",
+                    "escalation = { confirmations = 2 }\nclassify_trigger = \"user_turn\"",
+                ),
+                "mode escalation cannot use classify_trigger",
             ),
             (
                 VALID_CONFIG.replace("schema_version = 1", "schema_version = 2"),
@@ -1366,9 +1826,10 @@ classifier_magic = true
         ];
 
         for (toml, expected) in cases {
+            let error = error_message(&toml);
             assert!(
-                error_message(&toml).contains(expected),
-                "expected error containing {expected}"
+                error.contains(expected),
+                "expected error containing {expected}, got {error}"
             );
         }
     }
@@ -1461,10 +1922,10 @@ target = "azure"
     }
 
     #[test]
-    fn accepts_session_affinity_with_message_hash_fallback() -> ServerResult<()> {
+    fn accepts_new_session_trigger_with_message_hash_fallback() -> ServerResult<()> {
         let configured = VALID_CONFIG.replace(
             "base_threshold = 0.5",
-            "base_threshold = 0.25\nthreshold_step = 0.1\nsession_affinity = true\nmessage_hash_fallback = true",
+            "base_threshold = 0.25\nthreshold_step = 0.1\nclassify_trigger = \"new_session\"\nmessage_hash_fallback = true",
         );
         server_state_from_toml(&configured)?;
         Ok(())
@@ -1525,6 +1986,21 @@ target = "azure"
             return Err(ServerError::new("primary llm client is missing"));
         };
         assert_eq!(primary.max_retries, 0);
+
+        let maximum = VALID_CONFIG.replacen(
+            "base_url = \"https://example.test/v1\"",
+            &format!(
+                "base_url = \"https://example.test/v1\"\nmax_retries = {MAX_CONFIGURED_RETRIES}"
+            ),
+            1,
+        );
+        let config: ServerConfig = toml::from_str(&maximum).map_err(|error| {
+            ServerError::new(format!("failed to parse maximum retry config: {error}"))
+        })?;
+        let Some(primary) = config.llm_clients.get("primary") else {
+            return Err(ServerError::new("primary llm client is missing"));
+        };
+        assert_eq!(primary.max_retries, MAX_CONFIGURED_RETRIES);
         Ok(())
     }
 
@@ -1664,5 +2140,123 @@ target = "azure"
                     .contains(&format!("extra_headers cannot set \"{header}\""))
             );
         }
+    }
+
+    const ADVISOR_CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.anthropic]
+format = "anthropic_messages"
+base_url = "https://example.test"
+
+[targets.executor]
+id = "executor/model"
+llm_client = "anthropic"
+
+[targets.advisor]
+id = "advisor/model"
+llm_client = "anthropic"
+
+[routes.gated]
+id = "switchyard/advisor"
+type = "advisor"
+executor_target = "executor"
+advisor_target = "advisor"
+"#;
+
+    #[test]
+    fn advisor_route_parses_with_defaults_and_builds() -> ServerResult<()> {
+        let state = server_state_from_toml(ADVISOR_CONFIG)?;
+        assert_eq!(state.models().collect::<Vec<_>>(), ["switchyard/advisor"]);
+        Ok(())
+    }
+
+    #[test]
+    fn advisor_route_accepts_every_gate_knob() -> ServerResult<()> {
+        let tuned = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            concat!(
+                "advisor_target = \"advisor\"\n",
+                "reviewer_system_prompt = \"review it\"\n",
+                "redo_feedback_prefix = \"REVIEWER SAYS: \"\n",
+                "gate_trigger = \"pattern\"\n",
+                "gate_trigger_pattern = 'task_complete[\"\\s>:]*true'\n",
+                "max_reviews = 2\n",
+                "gate_stall_turns = 40\n",
+                "gate_min_tool_results = 1\n",
+                "advisor_max_tokens = 1024\n",
+                "advisor_temperature = 0.0\n",
+                "transcript_max_chars = 100000\n",
+                "fail_open = false\n",
+                "context_window = 200000\n",
+                "tool_calling = true\n",
+                "reasoning = true",
+            ),
+        );
+        server_state_from_toml(&tuned)?;
+        Ok(())
+    }
+
+    #[test]
+    fn advisor_route_rejects_unknown_keys() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"advisor\"\nbogus_field = 1",
+        );
+        assert!(error_message(&invalid).contains("bogus_field"));
+    }
+
+    #[test]
+    fn advisor_route_requires_both_targets() {
+        let missing = ADVISOR_CONFIG.replace("advisor_target = \"advisor\"\n", "");
+        assert!(error_message(&missing).contains("advisor_target"));
+    }
+
+    #[test]
+    fn advisor_route_rejects_unknown_target() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"missing\"",
+        );
+        assert!(error_message(&invalid).contains("missing"));
+    }
+
+    #[test]
+    fn advisor_route_rejects_invalid_pattern() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"advisor\"\ngate_trigger = \"pattern\"\ngate_trigger_pattern = \"(unclosed\"",
+        );
+        assert!(error_message(&invalid).contains("not a valid regex"));
+    }
+
+    #[test]
+    fn advisor_route_rejects_pattern_without_pattern_trigger() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"advisor\"\ngate_trigger_pattern = \"done\"",
+        );
+        assert!(
+            error_message(&invalid)
+                .contains("gate_trigger_pattern requires gate_trigger = \"pattern\"")
+        );
+    }
+
+    #[test]
+    fn advisor_route_pattern_trigger_requires_pattern() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"advisor\"\ngate_trigger = \"pattern\"",
+        );
+        assert!(error_message(&invalid).contains("non-empty gate_trigger_pattern"));
+    }
+
+    #[test]
+    fn advisor_route_rejects_zero_max_reviews() {
+        let invalid = ADVISOR_CONFIG.replace(
+            "advisor_target = \"advisor\"",
+            "advisor_target = \"advisor\"\nmax_reviews = 0",
+        );
+        assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
     }
 }

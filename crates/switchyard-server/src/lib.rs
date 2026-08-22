@@ -32,9 +32,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
-use libsy::{Algorithm, LibsyError};
+use libsy::{Algorithm, CallModel, LibsyError, RoutingOutcome, drive};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_llm_client::{ClientRouter, RunObservation, RunObserver, TranslatingLlmClient};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, Request, Usage};
@@ -42,8 +42,9 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::task;
 use tracing::{Instrument, Level};
 
-use switchyard_translation::{WireFormat, decode_request};
+use switchyard_translation::{WireFormat, decode_request, encode_aggregated_response};
 
+use crate::config::ServerConfig;
 use crate::response::into_http_response;
 use crate::stats::{StatsAccumulator, StatsSnapshot, prefix_probe, tracking_enabled_from_env};
 
@@ -112,6 +113,32 @@ struct RouteEntry {
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     count_tokens_target: Option<CountTokensTarget>,
+    config_name: Option<String>,
+}
+
+/// Decision result using the same selected/fallback order as libsy.
+#[derive(Serialize)]
+struct DecisionResponse<'a> {
+    selected: DecisionTargetResponse<'a>,
+    fallbacks: Vec<DecisionTargetResponse<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<Value>,
+}
+
+/// Borrowed response view over one target's existing configuration.
+#[derive(Serialize)]
+struct DecisionTargetResponse<'a> {
+    target: &'a str,
+    model: &'a ModelId,
+    llm_client: DecisionLlmClientResponse<'a>,
+    extra_body: &'a BTreeMap<String, Value>,
+}
+
+/// Non-secret client settings needed to call a selected model.
+#[derive(Serialize)]
+struct DecisionLlmClientResponse<'a> {
+    format: WireFormat,
+    base_url: &'a str,
 }
 
 /// Caller credential family required by forwarded-auth backends.
@@ -158,6 +185,7 @@ impl CountTokensTarget {
 #[derive(Clone)]
 pub struct ServerState {
     routes: Arc<BTreeMap<ModelId, RouteEntry>>,
+    config: Option<Arc<ServerConfig>>,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
     routing_log: Option<SharedRoutingLog>,
@@ -212,6 +240,7 @@ impl ServerState {
                 None,
                 ModelCapabilities::default(),
                 None,
+                None,
             )
         }))
     }
@@ -225,12 +254,20 @@ impl ServerState {
                 Option<CallerAuthKind>,
                 ModelCapabilities,
                 Option<CountTokensTarget>,
+                Option<String>,
             ),
         >,
     ) -> ServerResult<Self> {
         let mut entries = BTreeMap::new();
-        for (model, algorithm, target_clients, caller_auth, capabilities, count_tokens_target) in
-            routes
+        for (
+            model,
+            algorithm,
+            target_clients,
+            caller_auth,
+            capabilities,
+            count_tokens_target,
+            config_name,
+        ) in routes
         {
             let model = ModelId::from(model.trim());
             if model.is_empty() {
@@ -242,6 +279,7 @@ impl ServerState {
                 caller_auth,
                 capabilities,
                 count_tokens_target,
+                config_name,
             };
             if entries.insert(model.clone(), entry).is_some() {
                 return Err(ServerError::new(format!("duplicate route model {model}")));
@@ -257,11 +295,18 @@ impl ServerState {
         );
         Ok(Self {
             routes: Arc::new(entries),
+            config: None,
             metrics,
             stats,
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
         })
+    }
+
+    /// Retains the validated configuration used to describe decision results.
+    fn with_config(mut self, config: Arc<ServerConfig>) -> Self {
+        self.config = Some(config);
+        self
     }
 
     /// Enables durable per-request routing records at `path`.
@@ -284,6 +329,42 @@ impl ServerState {
 
     fn route_for_model(&self, model: &str) -> Option<&RouteEntry> {
         self.routes.get(model)
+    }
+
+    /// Resolves the routing outcome through the target names configured for its route.
+    fn decision_response<'a>(
+        &'a self,
+        route: &'a RouteEntry,
+        outcome: &RoutingOutcome,
+        response: Option<Value>,
+    ) -> Option<DecisionResponse<'a>> {
+        let config = self.config.as_ref()?;
+        let target_names = config.routing_target_names(route.config_name.as_ref()?)?;
+        let resolve = |model: &ModelId| {
+            let (target_name, target) = target_names
+                .iter()
+                .filter_map(|name| config.targets.get_key_value(*name))
+                .find(|(_, target)| target.id == *model)?;
+            let client = config.llm_clients.get(&target.llm_client)?;
+            Some(DecisionTargetResponse {
+                target: target_name,
+                model: &target.id,
+                llm_client: DecisionLlmClientResponse {
+                    format: client.format.wire_format(),
+                    base_url: client.base_url.as_str(),
+                },
+                extra_body: &target.extra_body,
+            })
+        };
+        Some(DecisionResponse {
+            selected: resolve(&outcome.selected_model_id)?,
+            fallbacks: outcome
+                .fallback_models
+                .iter()
+                .map(resolve)
+                .collect::<Option<Vec<_>>>()?,
+            response,
+        })
     }
 }
 
@@ -451,15 +532,17 @@ fn stats_observer(
     classifier_log: Option<(SharedRoutingLog, routing_log::RoutingLogContext)>,
 ) -> RunObserver {
     Arc::new(move |observation| match observation {
+        RunObservation::AnswerCall(call) => {
+            let latency_ms = call.duration.as_secs_f64() * 1_000.0;
+            if call.is_success {
+                stats.record_success(&call.selected_model, latency_ms);
+            } else {
+                stats.record_error(&call.selected_model);
+            }
+        }
         RunObservation::LlmCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
-            if call.is_answer_call {
-                if call.is_success {
-                    stats.record_success(&call.selected_model, latency_ms);
-                } else {
-                    stats.record_error(&call.selected_model);
-                }
-            } else if call.is_success {
+            if call.is_success {
                 if let (Some((log, context)), Some(usage)) =
                     (classifier_log.as_ref(), call.usage.as_ref())
                 {
@@ -501,6 +584,7 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(openai_responses))
+        .route("/v1/decision", post(decision))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/models", get(models))
         .route("/v1/stats", get(get_stats))
@@ -562,6 +646,95 @@ async fn openai_responses(
     handle_endpoint(state, started, headers, body, WireFormat::OpenAiResponses).await
 }
 
+/// One provider request submitted for a routing decision without an answer-model call.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionEndpointRequest {
+    input_format: WireFormat,
+    request: Value,
+}
+
+/// Selects a target while still allowing the algorithm's classifier and judge calls.
+async fn decision(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) if body.request.is_object() => body,
+        Ok(_) => {
+            return invalid_body_error(StatusCode::BAD_REQUEST, "request must be a JSON object");
+        }
+        Err(error) => {
+            return invalid_body_error(
+                error.status(),
+                format!("Request body must be valid JSON: {error}"),
+            );
+        }
+    };
+    let input_format = body.input_format;
+    let (route, request) = match resolve_route(
+        &state,
+        metadata_from_headers(headers),
+        body.request,
+        input_format,
+    ) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let mut outcome = match run_decision_only(route, request).await {
+        Ok(outcome) => outcome,
+        Err(error) => return algorithm_error(error),
+    };
+    let response = match outcome.response.take() {
+        Some(response) => {
+            let aggregate = match response.llm_response.into_agg().await {
+                Ok(aggregate) => aggregate,
+                Err(error) => return client_error(&error),
+            };
+            // The request moved into the decision run, so its namespace mapping
+            // is gone by here. A Codex tool call in this preview keeps its
+            // qualified name.
+            match encode_aggregated_response(
+                &aggregate,
+                input_format,
+                Some(outcome.selected_model_id.as_str()),
+            ) {
+                Ok(response) => Some(response),
+                Err(error) => return server_error(error.to_string()),
+            }
+        }
+        None => None,
+    };
+    match state.decision_response(route, &outcome, response) {
+        Some(response) => Json(response).into_response(),
+        None => {
+            server_error("routing outcome contains a model with no callable target configuration")
+        }
+    }
+}
+
+/// Completes routing-time calls and returns the outcome without serving its answer target.
+async fn run_decision_only(route: &RouteEntry, request: Request) -> libsy::Result<RoutingOutcome> {
+    drive(Arc::clone(&route.algorithm), request, |call| {
+        serve_decision_dependency(route, call)
+    })
+    .await
+}
+
+/// Serves a classifier or judge call that the decision depends on.
+async fn serve_decision_dependency(route: &RouteEntry, call: CallModel) -> libsy::Result<()> {
+    let model = call.models.first().cloned().ok_or(LibsyError::NoTargets)?;
+    let result = match route.target_clients.route(&model) {
+        Ok(client) => client
+            .call(call.request.clone())
+            .await
+            .map_err(|source| LibsyError::client_call(model, source)),
+        Err(source) => Err(LibsyError::client_call(model, source)),
+    };
+    call.respond(result)
+}
+
 /// Anthropic token counting against the route's explicitly configured target.
 async fn anthropic_count_tokens(
     State(state): State<ServerState>,
@@ -570,7 +743,9 @@ async fn anthropic_count_tokens(
 ) -> Response {
     let body = match llm_json_body(body) {
         Ok(body) => body,
-        Err(message) => return anthropic_error_response(invalid_body_error(message)),
+        Err((status, message)) => {
+            return anthropic_error_response(invalid_body_error(status, message));
+        }
     };
     let (route, request) = match resolve_route(
         &state,
@@ -656,7 +831,7 @@ async fn handle_endpoint_inner(
             )
             .await
         }
-        Err(message) => invalid_body_error(message),
+        Err((status, message)) => invalid_body_error(status, message),
     };
     let response = render_error_response(response, wire_format);
     metrics::record_client_response(response.status().as_u16());
@@ -666,11 +841,17 @@ async fn handle_endpoint_inner(
 
 fn llm_json_body(
     body: std::result::Result<Json<Value>, JsonRejection>,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<Value, (StatusCode, String)> {
     match body {
         Ok(Json(value)) if value.is_object() => Ok(value),
-        Ok(_) => Err("Request body must be a JSON object".to_string()),
-        Err(error) => Err(format!("Request body must be valid JSON: {error}")),
+        Ok(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object".to_string(),
+        )),
+        Err(error) => Err((
+            error.status(),
+            format!("Request body must be valid JSON: {error}"),
+        )),
     }
 }
 
@@ -688,7 +869,7 @@ fn resolve_route(
     wire_format: WireFormat,
 ) -> std::result::Result<(&RouteEntry, Request), Response> {
     let llm_request = decode_request(wire_format, &body)
-        .map_err(|error| invalid_body_error(error.to_string()))?;
+        .map_err(|error| invalid_body_error(StatusCode::BAD_REQUEST, error.to_string()))?;
     let requested_model = llm_request
         .model
         .clone()
@@ -746,24 +927,22 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
+    // Only the Codex namespace mapping is needed downstream, not the whole request.
+    let request_extensions = request.llm_request.extensions.clone();
     let algorithm = Arc::clone(&route.algorithm);
     let client_router = route.target_clients.clone();
     let observer = stats_observer(
         state.stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
     );
-    let (trace, response) =
+    let (selected_model, response) =
         match switchyard_llm_client::run(algorithm, client_router, request, Some(observer)).await {
             Ok(result) => result,
             Err(error) => return algorithm_error(error),
         };
-    let decision = trace.last();
     // The response carries the candidate that actually served it. Fall back to the routing
-    // decision for algorithms that return a response without an offloaded model call.
-    let served_model = response
-        .served_model()
-        .cloned()
-        .or_else(|| decision.map(|decision| decision.selected_model_id().clone()));
+    // selection for algorithms that return a response without an offloaded model call.
+    let served_model = response.served_model().cloned().or(Some(selected_model));
     let response = if let Some(served_model) = served_model.as_ref() {
         let cache_eligible = cache_probe
             .as_ref()
@@ -782,10 +961,11 @@ async fn handle_llm_request(
     };
 
     let response_model = served_model.as_ref().map(ToString::to_string);
-    let mut response = match into_http_response(response, wire_format, response_model) {
-        Ok(response) => response,
-        Err(error) => return server_error(error.to_string()),
-    };
+    let mut response =
+        match into_http_response(response, wire_format, response_model, request_extensions) {
+            Ok(response) => response,
+            Err(error) => return server_error(error.to_string()),
+        };
     if let Some(served_model) = served_model.as_ref() {
         attach_routing_headers(&mut response, served_model.as_str());
     }
@@ -913,7 +1093,7 @@ fn client_error(error: &LlmClientError) -> Response {
             "context_length_exceeded",
         ),
         LlmClientError::UpstreamHttp { status, body } => error_response(
-            StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
+            *status,
             upstream_error_message(body),
             "upstream_error",
             "upstream_error",
@@ -1039,13 +1219,8 @@ fn server_error(message: impl Into<String>) -> Response {
     )
 }
 
-fn invalid_body_error(message: impl Into<String>) -> Response {
-    error_response(
-        StatusCode::BAD_REQUEST,
-        message,
-        "invalid_request_error",
-        "invalid_body",
-    )
+fn invalid_body_error(status: StatusCode, message: impl Into<String>) -> Response {
+    error_response(status, message, "invalid_request_error", "invalid_body")
 }
 
 fn error_response(
@@ -1189,10 +1364,10 @@ fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
 
 // Builds the metadata Codex requires when it discovers models from a direct provider.
 //
-// This mirrors Codex's `ModelInfo` card. The launcher path builds the same card in
-// `switchyard/cli/launchers/codex_model_catalog.py`; keep the two in sync when Codex
-// changes the shape. Every field below is either derived from the route's declared
-// capabilities or a required `ModelInfo` field the server has no better value for.
+// This mirrors Codex's `ModelInfo` card. The benchmark harness builds the same card in
+// `benchmark/codex_model_catalog_lib.py`; keep the two in sync when Codex changes
+// the shape. Every field below is either derived from the route's declared capabilities or a
+// required `ModelInfo` field the server has no better value for.
 //
 // Two kinds of fields live here. context_window, tool_calling, and reasoning are model
 // facts a backend can publish; the route declares them in config today. The rest
@@ -1248,7 +1423,7 @@ fn codex_model_entry_json(model: &str, capabilities: ModelCapabilities, priority
 }
 
 // The reasoning-effort presets Codex offers for a reasoning-capable route. Kept in
-// step with the launcher template in `codex_model_catalog.py`.
+// step with the benchmark template in `codex_model_catalog_lib.py`.
 fn reasoning_levels() -> Value {
     json!([
         {"effort": "low", "description": "Fast responses with lighter reasoning"},
@@ -1373,10 +1548,9 @@ mod tests {
         let context = routing_log::RoutingLogContext::from_metadata(&metadata);
         let observer = stats_observer(StatsAccumulator::default(), Some((log.clone(), context)));
 
-        let call = |model: &str, is_answer_call: bool| {
-            RunObservation::LlmCall(LlmCallObservation {
+        let call = |model: &str, answer: bool| {
+            let observation = LlmCallObservation {
                 selected_model: ModelId::from(model),
-                is_answer_call,
                 is_success: true,
                 duration: Duration::from_millis(3),
                 usage: Some(Usage {
@@ -1384,7 +1558,12 @@ mod tests {
                     output_tokens: Some(7),
                     ..Usage::default()
                 }),
-            })
+            };
+            if answer {
+                RunObservation::AnswerCall(observation)
+            } else {
+                RunObservation::LlmCall(observation)
+            }
         };
         observer(call("judge-model", false));
         observer(call("routed-model", true));
