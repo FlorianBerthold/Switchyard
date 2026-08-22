@@ -10,15 +10,20 @@
 //!
 //! Signals do not decide every turn. An under-threshold turn abstains and falls
 //! through to the optional [`LlmTaskClassifier`] — the capability route's judge,
-//! joined in unchanged — and then to the picker's default tier. The judge is
-//! asked per turn and its verdict is never pinned to the session.
+//! joined in unchanged — and then to the picker's default tier. With the judge's
+//! default `classify_trigger` the judge is asked per turn and its verdict is never
+//! pinned to the session; a `user_turn` or `new_session` trigger wires an affinity
+//! router ahead of the judge, holding the verdict across the tool calls between
+//! user messages (or across the whole session).
 //!
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::fall_through::{DefaultTarget, FallThrough};
-use super::llm_class::{LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
+use super::llm_class::{
+    LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig, affinity_router,
+};
 use super::util::prompts::{SystemPromptProcessor, TargetPrompts};
 use super::util::stage::{
     DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, StageTargets,
@@ -72,8 +77,10 @@ pub struct LlmFallback {
     pub judge_target: ModelId,
     /// Judge configuration. `recent_turn_window` is worth setting to this router's
     /// `recent_window` so the judge reads the same span the signal scorer scored.
-    /// Note: `classify_trigger = new_session` and `message_hash_fallback` have no effect here —
-    /// the judge runs as a cascade classifier, not a standalone algorithm.
+    /// `classify_trigger` works as on the standalone capability route: a non-default
+    /// trigger wires an affinity router ahead of the judge, so tool continuations
+    /// within a user turn (or the rest of the session) reuse the verdict instead
+    /// of re-running the judge.
     pub config: TaskClassifierConfig,
 }
 
@@ -182,6 +189,22 @@ fn build_route(
         .with_processor(Arc::new(signals))
         .with_classifier(Arc::new(classifier));
     if let Some(fallback) = config.llm_fallback {
+        // A non-default classify trigger pins the judge's verdict through an
+        // affinity router. It sits behind the signals — which stay free to decide
+        // every turn — and ahead of the judge, whose calls it short-circuits.
+        if let Some(affinity) = affinity_router(
+            fallback.config.classify_trigger,
+            fallback.config.message_hash_fallback,
+        ) {
+            // Both roles must share one `Arc` so the classifier reads what the
+            // processor wrote.
+            router = router
+                .with_processor(affinity.clone())
+                .with_classifier(Arc::new(SourceStamp {
+                    inner: affinity,
+                    source: DecisionSource::Affinity,
+                }));
+        }
         // The capability judge takes its tiers in the same order the capability
         // route passes them: efficient first, capable second.
         router = router.with_classifier(Arc::new(SourceStamp {
@@ -219,6 +242,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::algorithms::util::affinity::ClassifyTrigger;
     use crate::algorithms::util::stage::DECISION_SOURCE_KEY;
     use crate::core::classifier::Score;
     use crate::core::state::StateValue;
@@ -416,6 +440,55 @@ mod tests {
         c
     }
 
+    /// A judge whose verdict is held across the tool continuations of a user turn.
+    fn config_with_user_turn_judge(recorder: &Arc<Recorder>, p_solve: f64) -> StageRouterConfig {
+        let mut c = config_with_judge(recorder, p_solve);
+        if let Some(fallback) = &mut c.llm_fallback {
+            fallback.config.classify_trigger = ClassifyTrigger::UserTurn;
+        }
+        c
+    }
+
+    fn judge_calls(recorder: &Recorder) -> usize {
+        recorder
+            .calls
+            .lock()
+            .iter()
+            .filter(|c| c.target == JUDGE)
+            .count()
+    }
+
+    /// The user turn opening the session: a single user message, no tool traffic yet.
+    fn opening_request() -> Request {
+        Request {
+            llm_request: LlmRequest {
+                model: Some("auto".to_string()),
+                messages: vec![Message::text(Role::User, "fix the build")],
+                ..LlmRequest::default()
+            },
+            raw_request: None,
+            metadata: Some(Metadata {
+                wire_format: Some(WireFormat::OpenAiChat),
+                session_id: Some("session-1".to_string()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// A fresh user message after a tool round-trip, re-opening classification.
+    fn follow_up_request() -> Request {
+        let mut request = turn_request(false);
+        request
+            .llm_request
+            .messages
+            .push(Message::text(Role::Assistant, "The build is fixed."));
+        request
+            .llm_request
+            .messages
+            .push(Message::text(Role::User, "now update the docs"));
+        request
+    }
+
     fn turn_request(failed: bool) -> Request {
         let content = if failed {
             "fatal runtime error: out of memory"
@@ -551,6 +624,49 @@ mod tests {
             2,
             "each undecided turn is its own question"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_user_turn_trigger_holds_the_verdict_across_tool_continuations() -> Result<()> {
+        let recorder = Arc::new(Recorder::default());
+        let router = recording_router(config_with_user_turn_judge(&recorder, 0.1))?;
+
+        // The opening user turn is judged once...
+        let (first, _) = test_drive(router.clone(), opening_request(), recorder.serve()).await?;
+        // ...and the tool continuations that follow it reuse the verdict.
+        let (second, _) = test_drive(router.clone(), turn_request(false), recorder.serve()).await?;
+        let (third, _) = test_drive(router.clone(), turn_request(false), recorder.serve()).await?;
+
+        assert_eq!(
+            judge_calls(&recorder),
+            1,
+            "only the user turn pays for the judge"
+        );
+        assert_eq!(first, "strong");
+        assert_eq!(second, "strong");
+        assert_eq!(third, "strong");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_user_message_retriggers_the_judge() -> Result<()> {
+        let recorder = Arc::new(Recorder::default());
+        let router = recording_router(config_with_user_turn_judge(&recorder, 0.1))?;
+
+        let (first, _) = test_drive(router.clone(), opening_request(), recorder.serve()).await?;
+        let (second, _) = test_drive(router.clone(), turn_request(false), recorder.serve()).await?;
+        *recorder.judge_p_solve.lock() = 0.9;
+        let (third, _) = test_drive(router.clone(), follow_up_request(), recorder.serve()).await?;
+
+        assert_eq!(
+            judge_calls(&recorder),
+            2,
+            "each user turn is its own question"
+        );
+        assert_eq!(first, "strong");
+        assert_eq!(second, "strong");
+        assert_eq!(third, "weak");
         Ok(())
     }
 

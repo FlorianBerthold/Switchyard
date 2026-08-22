@@ -179,6 +179,8 @@ pub enum DecisionSource {
     Ambiguous,
     /// An LLM classifier behind the signals decided the turn.
     LlmClassifier,
+    /// A retained affinity assignment decided the turn, short-circuiting the judge.
+    Affinity,
     /// Nothing resolved the turn, so it landed on the picker's default tier.
     FallOpen,
 }
@@ -192,6 +194,7 @@ impl DecisionSource {
             Self::Dimensions => "dimensions",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
+            Self::Affinity => "affinity",
             Self::FallOpen => "fall_open",
         }
     }

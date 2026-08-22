@@ -244,6 +244,7 @@ target = "strong"          # target the judge is called through (not a routing d
 base_threshold = 0.5       # p_solve floor to route efficient; below this → capable
 threshold_step = 0.1       # adds 0.1 for uncertain and 0.2 for unsupported verdicts
 recent_turn_window = 3     # conversation span the judge sees
+classify_trigger = "user_turn"  # optional; judge once per user message, reuse across tool calls
 prompt = "Estimate whether the efficient target can complete this request."
 response_format_type = "json_object"  # optional; default is "json_schema"
 ```
@@ -277,6 +278,7 @@ paths through its cascade:
 | `tests_passed` | A settled run — a recent test pass with a recent write and no windowed error — landed the turn on the efficient tier. |
 | `dimensions` | The corroborative scorer crossed `confidence_threshold` and picked the tier by the sign of the score. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a verdict. |
+| `affinity` | A retained verdict from an earlier turn was reused (`classify_trigger` other than `every_request`); the judge was not called. |
 | `fall_open` | The signals were ambiguous and the classifier failed or wasn't configured; the default tier was used. |
 
 ## When *not* to use stage-router
