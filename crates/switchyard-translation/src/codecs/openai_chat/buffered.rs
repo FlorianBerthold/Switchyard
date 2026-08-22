@@ -187,7 +187,7 @@ impl FormatCodec for OpenAiChatCodec {
             exact_preserved_request(&request.preservation, WireFormat::OpenAiChat, policy)
         {
             return Ok(EncodedRequest {
-                body,
+                body: fold_replayed_system_messages(body),
                 diagnostics: Vec::new(),
             });
         }
@@ -427,6 +427,63 @@ impl FormatCodec for OpenAiChatCodec {
             body: embed_preservation(body, &response.preservation, _policy),
             diagnostics: Vec::new(),
         })
+    }
+}
+
+// Exact same-format replay bypasses the normal encode path, so the
+// single-leading-system invariant from encode_request has to be re-applied to
+// the preserved body itself: strict chat templates (e.g. Mistral-family)
+// reject any system message that is not alone at position 0, and a client that
+// places one mid-conversation (e.g. after a compaction) would otherwise reach
+// the upstream verbatim. All system messages merge into one at the head, in
+// order of appearance; every other message keeps its place and payload. Bodies
+// already satisfying the invariant are returned untouched.
+fn fold_replayed_system_messages(body: Value) -> Value {
+    let Value::Object(mut object) = body else {
+        return body;
+    };
+    let Some(messages) = object.get("messages").and_then(Value::as_array) else {
+        return Value::Object(object);
+    };
+    let system_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            (message.get("role").and_then(Value::as_str) == Some("system")).then_some(index)
+        })
+        .collect();
+    if system_positions.is_empty() || system_positions.as_slice() == [0] {
+        return Value::Object(object);
+    }
+    let mut system_parts = Vec::new();
+    let mut rest = Vec::new();
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("system") {
+            system_parts.push(replayed_content_text(message.get("content")));
+        } else {
+            rest.push(message.clone());
+        }
+    }
+    let mut folded = vec![json!({
+        "role": "system",
+        "content": system_parts.join("\n\n"),
+    })];
+    folded.extend(rest);
+    object.insert("messages".to_string(), Value::Array(folded));
+    Value::Object(object)
+}
+
+// Reads text from a replayed message's content, whether a plain string or an
+// array of text parts.
+fn replayed_content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
     }
 }
 

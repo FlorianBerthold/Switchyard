@@ -631,6 +631,84 @@ fn openai_chat_leaves_zero_and_single_system_messages_unchanged() -> TestResult 
     Ok(())
 }
 
+// Reproduces the mid-conversation failure seen against strict chat templates:
+// a client (here after a compaction) sends a second system message deep in the
+// history. Exact same-format replay bypasses the normal encode path, so the
+// preserved body itself must still encode with a single system message at
+// position 0.
+#[test]
+fn openai_chat_exact_replay_folds_a_mid_conversation_system_message() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let body = json!({
+        "model": "agent",
+        "messages": [
+            {"role": "system", "content": "you are a coding agent"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "system", "content": "conversation was compacted"},
+            {"role": "user", "content": "continue"}
+        ]
+    });
+
+    // Preservation stays intact: nothing in the pipeline mutated the request,
+    // so the codec takes the exact same-format replay path.
+    let request = engine
+        .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+        .request;
+    assert!(!request.preservation.requests.is_empty());
+
+    let output = engine
+        .encode_request(WireFormat::OpenAiChat, &request, &policy)?
+        .body;
+
+    assert_eq!(
+        output["messages"],
+        json!([
+            {
+                "role": "system",
+                "content": "you are a coding agent\n\nconversation was compacted"
+            },
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "continue"}
+        ])
+    );
+    Ok(())
+}
+
+// Verifies exact replay stays byte-identical for bodies that already carry at
+// most one system message, leading — the lossless same-format hop is only
+// sacrificed where a strict template would reject the request.
+#[test]
+fn openai_chat_exact_replay_stays_exact_when_the_system_invariant_holds() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    for body in [
+        json!({"model": "agent", "messages": [{"role": "user", "content": "hi"}]}),
+        json!({
+            "model": "agent",
+            "messages": [
+                {"role": "system", "content": "you are a coding agent"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "continue"}
+            ]
+        }),
+    ] {
+        let request = engine
+            .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+            .request;
+
+        let output = engine
+            .encode_request(WireFormat::OpenAiChat, &request, &policy)?
+            .body;
+
+        assert_eq!(output, body);
+    }
+    Ok(())
+}
+
 // Verifies structured Anthropic system blocks remain separated in OpenAI system text.
 #[test]
 fn anthropic_structured_system_blocks_preserve_boundaries_for_openai_chat() -> TestResult {
