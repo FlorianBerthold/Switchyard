@@ -44,6 +44,14 @@ jobs:
           cmake --version | head -1
           dpkg-deb --version | head -1
 
+      - name: Run Rust test suite
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          # switchyard-py needs Python dev headers the runner does not have;
+          # the routing/translation/server crates carry the tests that matter.
+          cargo test --locked --workspace --exclude switchyard-py
+
       - name: Build and inspect Debian package
         run: |
           set -euo pipefail
