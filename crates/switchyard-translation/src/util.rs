@@ -275,10 +275,14 @@ pub fn exact_preserved_response(
         .flatten()
 }
 
-/// Applies a selected target model and optionally prepends its system prompt.
+/// Applies a selected target model and optionally installs its system prompt.
 ///
 /// Model-only preparation restamps built-in preserved bodies so exact replay uses the target.
-/// Adding a prompt invalidates preserved bodies because they predate that content mutation.
+/// Adding a prompt invalidates preserved bodies because they predate that content mutation,
+/// and makes the target prompt the request's only system voice: the client's own system-shaped
+/// content demotes into the conversation (see [`demote_client_system_content`]) so encoders
+/// bound to a single system message keep the target's prompt alone instead of folding the
+/// client's into it.
 /// Call this once per candidate using a request that has not already received a target prompt.
 pub fn prepare_request_for_target(
     request: &mut LlmRequest,
@@ -288,6 +292,7 @@ pub fn prepare_request_for_target(
     let target = target.to_string();
     request.model = Some(target.clone());
     if let Some(prompt) = prompt {
+        demote_client_system_content(request);
         request.instructions.insert(
             0,
             InstructionBlock {
@@ -301,6 +306,39 @@ pub fn prepare_request_for_target(
     } else {
         stamp_preserved_request_models(&mut request.preservation, &target);
     }
+}
+
+// Moves the client's system-shaped content — system instructions, then any
+// leading system-role messages — into the conversation as a leading user
+// message, keeping the demoted text a turn of its own ahead of the client's
+// first turn.
+fn demote_client_system_content(request: &mut LlmRequest) {
+    let mut demoted: Vec<ContentBlock> = Vec::new();
+    request.instructions.retain_mut(|instruction| {
+        if instruction.role == Role::System {
+            demoted.append(&mut instruction.content);
+            false
+        } else {
+            true
+        }
+    });
+    while let Some(first) = request.messages.first_mut() {
+        if first.role != Role::System {
+            break;
+        }
+        demoted.append(&mut first.content);
+        request.messages.remove(0);
+    }
+    if demoted.is_empty() {
+        return;
+    }
+    request.messages.insert(
+        0,
+        Message {
+            role: Role::User,
+            content: demoted,
+        },
+    );
 }
 
 // Retains exact replay only where the built-in wire model field can be updated safely.
