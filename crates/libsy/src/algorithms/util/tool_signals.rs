@@ -5,7 +5,8 @@
 //!
 //! The extractor walks normalized messages, finds tool calls and results,
 //! pattern-matches their text against a curated error table, and aggregates
-//! conversation-history metrics used by [`crate::StageRouter`].
+//! conversation-history metrics used by [`crate::StageRouter`] and the
+//! advisor gate's request-side guards.
 //!
 //! All logic is pure and deterministic — no I/O, no shared state.
 
@@ -13,7 +14,7 @@
 
 use async_trait::async_trait;
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, Request};
+use switchyard_protocol::{ContentBlock, Request, Role};
 
 use crate::Result;
 
@@ -100,6 +101,7 @@ static EDIT_TOOL_NAMES: &[&str] = &[
     "notebookedit",
     "str_replace",
     "str_replace_based_edit_tool",
+    "apply_patch", // codex's edit tool
     "text_editor",
     "patch", // hermes's str_replace-style edit tool
 ];
@@ -124,6 +126,10 @@ static BASH_WRITE_PATTERNS: &[&str] = &[
     "<<'eof'",
     "<< eof",
 ];
+
+/// Python file-write expressions, which only indicate a write when an
+/// interpreter is running them rather than a search looking for them.
+static PYTHON_WRITE_PATTERNS: &[&str] = &["write_text(", "writelines(", ".write("];
 
 static BASH_EDIT_PATTERNS: &[&str] = &[
     "sed -i",
@@ -160,6 +166,7 @@ static BASH_TOOL_NAMES: &[&str] = &[
     "shell",
     "local_shell_call",
     "terminal",
+    "exec_command", // codex
 ];
 
 // Prefer false negatives: tests_passed routes the picker to EFFICIENT, so a false
@@ -201,7 +208,9 @@ pub const DEFAULT_RECENT_WINDOW: usize = 3;
 /// Tool-execution signals extracted from a normalized [`Request`].
 ///
 /// A request-side processor stores these signals in [`State`](crate::State) for
-/// [`crate::StageRouter`] and its classifier to consume.
+/// [`crate::StageRouter`] and its classifier to consume. The advisor gate's
+/// request-side guards read the conversation-shape counts directly via
+/// [`ToolSignals::from_request`].
 #[derive(Clone, Debug, Default)]
 pub struct ToolSignals {
     /// Max severity across the recent window (last `recent_window` tool results):
@@ -233,6 +242,12 @@ pub struct ToolSignals {
     pub pure_bash_streak: u32,
     /// At least one of the last three tool results matched a test-pass pattern.
     pub tests_passed: bool,
+    /// Total `ToolResult` blocks, counted per block (a message batching N
+    /// results contributes N) and including empty-content results.
+    pub tool_result_count: u32,
+    /// Messages with `Role::Assistant`, unlike [`ToolSignals::turn_depth`],
+    /// which counts every message regardless of role.
+    pub assistant_turn_count: u32,
     /// Message-count proxy for turn depth. Wire-format dependent (Anthropic batches
     /// tool results into fewer messages than OpenAI-chat), so gates keyed on it are
     /// approximate across request origins.
@@ -291,7 +306,7 @@ impl Default for ToolSignalProcessor {
 #[async_trait]
 impl Processor<State> for ToolSignalProcessor {
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
-        if let Event::Request(req) = event {
+        if let Event::Request { request: req, .. } = event {
             let tool_signal = ToolSignals::from_request(req, Some(self.recent_window));
             state.tool_signals = Some(tool_signal);
         }
@@ -320,6 +335,9 @@ fn classify_tool_call(name: &str, command: Option<&str>) -> ToolCategory {
         if BASH_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) {
             return ToolCategory::Write;
         }
+        if cmd.contains("python") && PYTHON_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) {
+            return ToolCategory::Write;
+        }
         if BASH_EDIT_PATTERNS.iter().any(|p| cmd.contains(p)) {
             return ToolCategory::Edit;
         }
@@ -344,8 +362,13 @@ fn extract_tool_signals_with_window(request: &Request, recent_window: usize) -> 
     let mut tool_texts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ObservedToolCall> = Vec::new();
     let mut compacted = false;
+    let mut tool_result_count = 0usize;
+    let mut assistant_turn_count = 0usize;
 
     for message in messages {
+        if message.role == Role::Assistant {
+            assistant_turn_count += 1;
+        }
         for block in &message.content {
             match block {
                 ContentBlock::ToolCall(call) => {
@@ -355,6 +378,8 @@ fn extract_tool_signals_with_window(request: &Request, recent_window: usize) -> 
                     });
                 }
                 ContentBlock::ToolResult(result) => {
+                    // Before the empty-text filter: empty results still count.
+                    tool_result_count += 1;
                     let text = result
                         .content
                         .iter()
@@ -378,6 +403,8 @@ fn extract_tool_signals_with_window(request: &Request, recent_window: usize) -> 
 
     let mut signal = build_signal(tool_texts, tool_calls, messages.len() as u32, recent_window);
     signal.compacted = compacted;
+    signal.tool_result_count = u32::try_from(tool_result_count).unwrap_or(u32::MAX);
+    signal.assistant_turn_count = u32::try_from(assistant_turn_count).unwrap_or(u32::MAX);
     signal
 }
 
@@ -388,10 +415,32 @@ const COMPACTION_MARKER: &str = "session is being continued";
 /// The shell command a tool call carries, when it has one. Harnesses name the
 /// field `command`; anything else is a tool whose category comes from its name.
 fn command_of(arguments: &Value) -> Option<String> {
-    arguments
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::to_lowercase)
+    // the Responses wire format sends arguments as a JSON string, not an object
+    let decoded = arguments
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let object = decoded.as_ref().unwrap_or(arguments);
+
+    ["command", "cmd", "input"]
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .find_map(command_text)
+}
+
+/// A command field as lowercase text, from a string or an argv array.
+fn command_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.to_lowercase()),
+        Value::Array(parts) => {
+            let joined = parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then(|| joined.to_lowercase())
+        }
+        _ => None,
+    }
 }
 
 /// Text carried by a content block, ignoring the non-textual kinds.
@@ -493,7 +542,10 @@ fn build_signal(
         tests_passed,
         turn_depth,
         // Set by extract_tool_signals_with_window after the format-specific extract,
-        // which scans all message contents for the compaction marker.
+        // which scans all message contents for the compaction marker and tallies
+        // the raw conversation-shape counts.
+        tool_result_count: 0,
+        assistant_turn_count: 0,
         compacted: false,
     }
 }
@@ -773,6 +825,38 @@ mod tests {
     }
 
     #[test]
+    fn conversation_counts_are_per_block_and_role_aware() {
+        // A batched user message (Anthropic shape) contributes one count per
+        // ToolResult block, empty-content results included. assistant_turn_count
+        // tracks Role::Assistant only, while turn_depth counts every message.
+        let result = |content: Vec<ContentBlock>| {
+            ContentBlock::ToolResult(ToolResult {
+                tool_call_id: String::new(),
+                content,
+                is_error: None,
+            })
+        };
+        let request = with_messages(vec![
+            Message::text(Role::User, "do something"),
+            Message::text(Role::Assistant, "working"),
+            Message {
+                role: Role::User,
+                content: vec![
+                    result(vec![ContentBlock::Text {
+                        text: "ok".to_string(),
+                    }]),
+                    result(Vec::new()),
+                ],
+            },
+            tc("Bash"),
+        ]);
+        let sig = ToolSignals::from_request(&request, None);
+        assert_eq!(sig.tool_result_count, 2);
+        assert_eq!(sig.assistant_turn_count, 2);
+        assert_eq!(sig.turn_depth, 4);
+    }
+
+    #[test]
     fn recent_window_counts_only_last_default_window_tool_calls() {
         // 5 writes + 1 edit at the end → the default window (3) should see
         // the last 3 calls: 1 edit + 2 writes (not all 6 calls).
@@ -795,6 +879,57 @@ mod tests {
         assert_eq!(sig.edit_count, 1);
         assert_eq!(sig.recent_write_count, 2);
         assert_eq!(sig.recent_edit_count, 1);
+    }
+
+    #[test]
+    fn codex_apply_patch_counts_as_an_edit() {
+        let request = with_messages(vec![tc("apply_patch"), tr("Success. Updated the file")]);
+        let sig = ToolSignals::from_request(&request, None);
+        assert_eq!(sig.edit_count, 1);
+        assert_eq!(sig.recent_edit_count, 1);
+    }
+
+    fn exec_command(cmd: Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: String::new(),
+                name: "exec_command".to_string(),
+                arguments: cmd,
+            })],
+        }
+    }
+
+    #[test]
+    fn codex_exec_command_is_classified() {
+        // arguments arrive as a JSON string, with the command under `cmd`
+        let args = json!(r#"{"cmd":"sed -i s/a/b/ src/lib.rs","workdir":"/x"}"#);
+        let request = with_messages(vec![exec_command(args), tr("ok")]);
+        assert_eq!(
+            ToolSignals::from_request(&request, None).recent_edit_count,
+            1
+        );
+    }
+
+    #[test]
+    fn python_write_expressions_need_a_python_command() {
+        let write = with_messages(vec![
+            exec_command(json!({"cmd": "python3 - <<'PY'\np.write_text(s)\nPY"})),
+            tr("ok"),
+        ]);
+        assert_eq!(
+            ToolSignals::from_request(&write, None).recent_write_count,
+            1
+        );
+
+        let search = with_messages(vec![
+            exec_command(json!({"cmd": "grep -R '.write(' src"})),
+            tr("ok"),
+        ]);
+        assert_eq!(
+            ToolSignals::from_request(&search, None).recent_write_count,
+            0
+        );
     }
 
     #[test]
