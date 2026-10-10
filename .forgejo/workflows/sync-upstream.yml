@@ -42,7 +42,7 @@ jobs:
           fi
 
           if git merge --no-edit upstream/main; then
-            git push "https://x-access-token:${GH_TOKEN}@git.sub-net.at/Sub-Net/switchyard.git" main
+            git push "https://x-access-token:${GH_TOKEN}@git.sub-net.at/${GITHUB_REPOSITORY}.git" main
             echo "Merged upstream/main and pushed."
           else
             git merge --abort || true
