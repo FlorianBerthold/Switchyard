@@ -452,7 +452,7 @@ requires-dist = [
     { name = "grep-ast", specifier = ">=0.3" },
     { name = "harbor", git = "https://github.com/harbor-framework/harbor.git?rev=a56546feb7d2da0b3196bbd7b05adacb72449391" },
     { name = "jsonschema", specifier = ">=4.0" },
-    { name = "litellm", specifier = ">=1.0" },
+    { name = "litellm", specifier = "==1.83.14" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "openai", marker = "extra == 'llm'", specifier = ">=1.0" },
     { name = "pydantic", specifier = ">=2.0" },
