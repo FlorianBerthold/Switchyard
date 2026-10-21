@@ -59,6 +59,10 @@ docs = [
 
 [tool.uv]
 managed = true
+# Sub-Net: litellm only arrives transitively via the harbor git dependency, which
+# leaves it unpinned. Hold it at a known-good exact version so a re-lock cannot
+# pull a compromised release (1.107.0 was trojaned on PyPI, 2026-10-21).
+constraint-dependencies = ["litellm==1.85.0"]
 
 [project.urls]
 Homepage = "https://github.com/NVIDIA-NeMo/Switchyard"
