@@ -24,7 +24,7 @@ use super::llm_class::{
 use super::util::prompts::prepend_system_prompt;
 use super::util::stage::{
     DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
-    record_decision_source, record_routing_decision,
+    record_routing_decision,
 };
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
@@ -43,7 +43,7 @@ struct TierPromptProcessor {
 }
 
 #[async_trait]
-impl Processor<State> for TierPromptProcessor {
+impl Processor for TierPromptProcessor {
     async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Decision {
             request, category, ..
@@ -67,12 +67,12 @@ impl Processor<State> for TierPromptProcessor {
 /// The classifiers themselves are composition-agnostic and write no state; only
 /// this router knows where each sits in its cascade.
 struct SourceStamp {
-    inner: Arc<dyn Classifier<State>>,
+    inner: Arc<dyn Classifier>,
     source: DecisionSource,
 }
 
 #[async_trait]
-impl Classifier<State> for SourceStamp {
+impl Classifier for SourceStamp {
     async fn score(
         &self,
         state: &mut State,
@@ -82,7 +82,6 @@ impl Classifier<State> for SourceStamp {
         let (classification, served) = self.inner.score(state, request, driver).await?;
         // An abstaining classifier passes the turn on, so it is not its to claim.
         if let Some(winner) = classification.argmax(false)? {
-            record_decision_source(state, self.source);
             record_routing_decision(self.source, &winner.target);
             driver.set_evidence_if_empty(serde_json::json!({
                 "source": self.source.as_str(),
@@ -98,7 +97,7 @@ struct FallOpen {
 }
 
 #[async_trait]
-impl Classifier<State> for FallOpen {
+impl Classifier for FallOpen {
     async fn score(
         &self,
         state: &mut State,
@@ -124,12 +123,12 @@ impl Classifier<State> for FallOpen {
 
 /// The capability judge a stage router falls through to.
 pub struct LlmFallback {
-    /// Judge configuration. `recent_turn_window` is worth setting to this router's
-    /// `recent_window` so the judge reads the same span the signal scorer scored.
-    /// `classify_trigger` works as on the standalone capability route: a non-default
-    /// trigger wires an affinity router ahead of the judge, so tool continuations
-    /// within a user turn (or the rest of the session) reuse the verdict instead
-    /// of re-running the judge.
+    /// Judge configuration. Its `recent_turn_window` counts trailing messages, while
+    /// this router's `recent_window` counts tool results.
+    /// `classify_trigger` works as on the standalone capability route (Sub-Net fork):
+    /// a non-default trigger wires an affinity router ahead of the judge, so tool
+    /// continuations within a user turn (or the rest of the session) reuse the
+    /// verdict instead of re-running the judge.
     pub config: TaskClassifierConfig,
 }
 
@@ -139,6 +138,8 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
+    /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
+    pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
     /// [`DEFAULT_RECENT_WINDOW`].
     pub recent_window: Option<usize>,
@@ -166,6 +167,7 @@ impl StageRouterConfig {
         Self {
             mode,
             confidence_threshold,
+            capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
             capable_hold_turns: 2,
@@ -181,7 +183,7 @@ impl StageRouterConfig {
 /// decide first, an optional capability judge takes the turns they cannot, and
 /// the picker's default tier closes the cascade so a turn is never left unrouted.
 pub struct StageRouter {
-    route: FallThrough<State>,
+    route: FallThrough,
 }
 
 impl StageRouter {
@@ -213,20 +215,23 @@ impl Algorithm for StageRouter {
 
 /// Wires the cascade the wrapper drives. Exposed so a composition above can
 /// stack a prelude onto it.
-pub(crate) fn build_stage_route(config: StageRouterConfig) -> Result<FallThrough<State>> {
-    if !(0.0..=1.0).contains(&config.confidence_threshold) {
-        return Err(LibsyError::AlgorithmError {
-            message: format!(
-                "confidence_threshold must be between 0 and 1, got {}",
-                config.confidence_threshold
-            ),
-        });
+pub(crate) fn build_stage_route(config: StageRouterConfig) -> Result<FallThrough> {
+    for (name, threshold) in [
+        ("confidence_threshold", config.confidence_threshold),
+        ("capable_first_threshold", config.capable_first_threshold),
+    ] {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(LibsyError::AlgorithmError {
+                message: format!("{name} must be between 0 and 1, got {threshold}"),
+            });
+        }
     }
     config.tool_semantics.validate()?;
     let default_tier = config.mode.default_tier();
     let fall_open = FallOpen { default_tier };
 
     let mut classifier = StageClassifier::new(config.mode, config.confidence_threshold)
+        .with_capable_first_threshold(config.capable_first_threshold)
         .with_capable_hold_turns(config.capable_hold_turns);
     if let Some(notes) = config.handoff_notes {
         classifier = classifier.with_handoff_notes(notes);
@@ -235,7 +240,7 @@ pub(crate) fn build_stage_route(config: StageRouterConfig) -> Result<FallThrough
         recent_window: config.recent_window.unwrap_or(DEFAULT_RECENT_WINDOW),
         tool_semantics: config.tool_semantics,
     };
-    let mut router = FallThrough::<State>::new_with_state()
+    let mut router = FallThrough::new_with_state()
         .with_name(STAGE_ROUTER)
         .with_processor(Arc::new(signals))
         .with_classifier(Arc::new(classifier));
@@ -288,17 +293,16 @@ mod tests {
 
     use super::*;
     use crate::algorithms::util::affinity::ClassifyTrigger;
-    use crate::algorithms::util::stage::{DECISION_SOURCE_KEY, clear_fall_open, set_fall_open};
+    use crate::algorithms::util::stage::{clear_fall_open, set_fall_open};
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
-    use crate::core::state::StateValue;
-    use crate::core::testing::{empty_driver, test_drive_with_models};
+    use crate::core::testing::test_drive_with_models;
     use switchyard_protocol::{Category, Message, Metadata, ModelId, Role, WireFormat};
 
     /// A classifier that always picks `target`, standing in for a cascade member.
     struct Fixed(&'static str);
 
     #[async_trait]
-    impl Classifier<State> for Fixed {
+    impl Classifier for Fixed {
         async fn score(
             &self,
             _state: &mut State,
@@ -320,7 +324,7 @@ mod tests {
     struct Abstains;
 
     #[async_trait]
-    impl Classifier<State> for Abstains {
+    impl Classifier for Abstains {
         async fn score(
             &self,
             _state: &mut State,
@@ -331,19 +335,29 @@ mod tests {
         }
     }
 
-    async fn stamped(inner: Arc<dyn Classifier<State>>) -> Result<Option<String>> {
+    async fn stamped(inner: Arc<dyn Classifier>) -> Result<Option<String>> {
         let stamp = SourceStamp {
             inner,
             source: DecisionSource::LlmClassifier,
         };
-        let mut state = State::default();
+        let (driver, mut rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
         stamp
-            .score(&mut state, &mut Request::default(), &empty_driver())
+            .score(&mut State::default(), &mut Request::default(), &driver)
             .await?;
-        Ok(match state.extra.get(DECISION_SOURCE_KEY) {
-            Some(StateValue::String(source)) => Some(source.clone()),
-            _ => None,
-        })
+        driver
+            .finish(Ok(crate::RoutingOutcome::route_to(
+                "strong".into(),
+                Vec::new(),
+                Request::default(),
+            )))
+            .await?;
+        let Some(Ok(crate::Step::Done(outcome))) = rx.recv().await else {
+            panic!("expected Done step");
+        };
+        Ok(outcome
+            .metadata
+            .and_then(|metadata| metadata.evidence)
+            .and_then(|evidence| evidence.get("source")?.as_str().map(str::to_string)))
     }
 
     #[tokio::test]
@@ -500,7 +514,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Processor<State> for TierDecider {
+    impl Processor for TierDecider {
         async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
             if matches!(event, Event::Request { .. }) {
                 let mut requests = self.requests.lock();
@@ -754,6 +768,38 @@ mod tests {
             2,
             "each undecided turn is its own question"
         );
+        Ok(())
+    }
+
+    // Fork divergence (Sub-Net): upstream asserts the cascade judge ignores the
+    // retaining triggers. The fork wires an affinity router ahead of the judge
+    // (see `build_stage_route`), so a retaining trigger is honoured here exactly
+    // as on a standalone capability route.
+    #[tokio::test]
+    async fn the_fallback_judge_honours_the_retaining_triggers() -> Result<()> {
+        for trigger in [ClassifyTrigger::UserTurn, ClassifyTrigger::NewSession] {
+            let recorder = Arc::new(Recorder::default());
+            let mut config = config_with_judge(&recorder, 0.9);
+            config
+                .llm_fallback
+                .as_mut()
+                .expect("config_with_judge sets a judge")
+                .config
+                .classify_trigger = trigger;
+            let router = recording_router(config)?;
+
+            // The opening user turn of a session, then a tool continuation of it.
+            for request in [opening_request(), turn_request(false)] {
+                test_drive_with_models(router.clone(), request, runtime_models(), recorder.serve())
+                    .await?;
+            }
+
+            assert_eq!(
+                recorder.judge_calls(),
+                1,
+                "{trigger:?} did not retain the verdict"
+            );
+        }
         Ok(())
     }
 
