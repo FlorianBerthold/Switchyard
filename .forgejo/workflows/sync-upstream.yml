@@ -46,7 +46,19 @@ jobs:
             echo "Merged upstream/main and pushed."
           else
             git merge --abort || true
-            body="Automatic merge of upstream/main failed with conflicts. Manual resolution required. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            body="Automatic merge of upstream/main failed with conflicts. Manual resolution required. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_NUMBER}"
+            # Forgejo run URLs use the per-repo run number; GITHUB_RUN_ID is the
+            # global task id and 404s. One open conflict issue at a time: later
+            # failures comment on it instead of opening a new issue every week.
+            open_issue=$(curl -sf "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues?state=open&type=issues&limit=50" \
+              -H "Authorization: token ${GH_TOKEN}" |
+              jq -r '[.[] | select(.title | startswith("Upstream sync conflict"))][0].number // empty') || open_issue=""
+            if [ -n "$open_issue" ]; then
+              curl -sf -X POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${open_issue}/comments" \
+                -H "Authorization: token ${GH_TOKEN}" -H "Content-Type: application/json" \
+                -d "$(jq -cn --arg body "$(date -u +%Y-%m-%d): $body" '{body: $body}')" >/dev/null
+              exit 1
+            fi
             curl -sf -X POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" \
               -H "Authorization: token ${GH_TOKEN}" -H "Content-Type: application/json" \
               -d "$(jq -cn --arg title "Upstream sync conflict $(date -u +%Y-%m-%d)" --arg body "$body" \
