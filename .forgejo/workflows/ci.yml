@@ -136,10 +136,30 @@ jobs:
           printf '%s\n' "$DEB_DEPLOY_SSH_KEY" | ssh-add -
 
           scp "${ssh_opts[@]}" "$deb_file" "$remote:$remote_file"
-          # The validated, fixed-format remote path is intentionally expanded locally.
-          # shellcheck disable=SC2029
-          ssh "${ssh_opts[@]}" "$remote" \
-            "cd /srv/repos/debian && reprepro includedeb trixie '$remote_file'"
-          ssh "${ssh_opts[@]}" "$remote" \
-            "cd /srv/repos/debian && reprepro export trixie"
+          # reprepro keeps one version per package and drops the old pool file
+          # once nothing references it, which used to take the deploy's rollback
+          # pin with it. Snapshot the currently published version before
+          # replacing it, and the new one after: the pool file of every
+          # snapshotted version stays fetchable (the role installs the pinned
+          # version from its pool file). reprepro-snapshot-cleanup keeps the
+          # newest 10 per name prefix, i.e. a 10-release rollback window.
+          ssh "${ssh_opts[@]}" "$remote" bash -s -- "$remote_file" "$VERSION" <<'REMOTE'
+          set -euo pipefail
+          cd /srv/repos/debian
+          snapshot_name() { printf 'switchyard-server-v%s' "${1//+/-}"; }
+          [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+subnet[0-9]+$ ]]
+          current="$(reprepro list trixie switchyard-server | awk 'NR == 1 {print $NF}')"
+          if [[ -n "$current" && "$current" != "$2" ]]; then
+            previous_snapshot="$(snapshot_name "$current")"
+            if [[ ! -d "dists/trixie/snapshots/$previous_snapshot" ]]; then
+              reprepro gensnapshot trixie "$previous_snapshot"
+            fi
+          fi
+          reprepro includedeb trixie "$1"
+          reprepro export trixie
+          release_snapshot="$(snapshot_name "$2")"
+          if [[ ! -d "dists/trixie/snapshots/$release_snapshot" ]]; then
+            reprepro gensnapshot trixie "$release_snapshot"
+          fi
+          REMOTE
           printf 'Published %s to deb.sub-net.at\n' "$deb_file"
