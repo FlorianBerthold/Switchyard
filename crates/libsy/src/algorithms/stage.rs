@@ -191,6 +191,12 @@ impl StageRouter {
     /// when configured, is called through the runtime `judge` model.
     ///
     /// Errors if either threshold in `config` is outside `[0.0, 1.0]`.
+    ///
+    /// Fork divergence (Sub-Net): a `classify_trigger` of `user_turn` or
+    /// `new_session`, and `message_hash_fallback`, are accepted on the fallback
+    /// judge. `build_stage_route` wires an affinity router ahead of the judge, so
+    /// these knobs retain the verdict instead of doing nothing, and upstream's
+    /// "no effect on the stage fallback judge" load error does not apply.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
             route: build_stage_route(config)?,
@@ -292,6 +298,8 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    // The fork's affinity test asserts on the trigger, so it needs the enum here
+    // rather than through the hoisted import upstream added for its load check.
     use crate::algorithms::util::affinity::ClassifyTrigger;
     use crate::algorithms::util::stage::{clear_fall_open, set_fall_open};
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
@@ -416,6 +424,49 @@ mod tests {
                     base_threshold: -0.1,
                     ..LlmCapabilityConfig::default()
                 }),
+                ..Default::default()
+            },
+        });
+        assert!(matches!(
+            StageRouter::new(config),
+            Err(LibsyError::AlgorithmError { .. })
+        ));
+    }
+
+    // Fork divergence (Sub-Net): upstream rejects a retaining `classify_trigger`
+    // on the fallback judge because its judge retains nothing. The fork wires an
+    // affinity router ahead of the judge, so the trigger takes effect and loads.
+    #[test]
+    fn accepts_retaining_triggers_on_the_fallback_judge() {
+        for (trigger, message_hash_fallback) in [
+            (ClassifyTrigger::UserTurn, false),
+            (ClassifyTrigger::NewSession, false),
+            (ClassifyTrigger::UserTurn, true),
+            (ClassifyTrigger::NewSession, true),
+        ] {
+            let mut config = config();
+            config.llm_fallback = Some(LlmFallback {
+                config: TaskClassifierConfig {
+                    classify_trigger: trigger,
+                    message_hash_fallback,
+                    ..Default::default()
+                },
+            });
+            assert!(
+                StageRouter::new(config).is_ok(),
+                "{trigger:?} with message_hash_fallback = {message_hash_fallback}"
+            );
+        }
+    }
+
+    /// Still a load error on every route: `every_request` retains no target, so a
+    /// message-hash fallback has nothing to key on.
+    #[test]
+    fn rejects_message_hash_fallback_with_every_request() {
+        let mut config = config();
+        config.llm_fallback = Some(LlmFallback {
+            config: TaskClassifierConfig {
+                message_hash_fallback: true,
                 ..Default::default()
             },
         });
@@ -772,9 +823,10 @@ mod tests {
     }
 
     // Fork divergence (Sub-Net): upstream asserts the cascade judge ignores the
-    // retaining triggers. The fork wires an affinity router ahead of the judge
-    // (see `build_stage_route`), so a retaining trigger is honoured here exactly
-    // as on a standalone capability route.
+    // retaining triggers, and (since #1036) rejects them at load. The fork wires
+    // an affinity router ahead of the judge (see `build_stage_route`), so a
+    // retaining trigger is honoured here exactly as on a standalone capability
+    // route. Upstream's counterpart test for the "ignored" behaviour is dropped.
     #[tokio::test]
     async fn the_fallback_judge_honours_the_retaining_triggers() -> Result<()> {
         for trigger in [ClassifyTrigger::UserTurn, ClassifyTrigger::NewSession] {

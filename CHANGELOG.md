@@ -31,6 +31,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [host integration guide](docs/getting_started.md#drive-the-algorithm).
   ([#948](https://github.com/NVIDIA-NeMo/Switchyard/pull/948))
 
+### Changed
+
+- **Stage fallback-judge knobs that had no effect are now rejected** — upstream
+  rejects a `stage_router` route carrying a `classifier.classify_trigger` other
+  than `every_request` or `classifier.message_hash_fallback`, because its stage
+  fallback judge runs on every ambiguous turn and retains no verdict. **The
+  Sub-Net fork keeps these keys**: it wires an affinity router ahead of the
+  fallback judge, so both take effect and load cleanly (only a
+  `message_hash_fallback` without a retaining trigger stays a load error).
+  Composite routes, which own the judge trigger, are
+  unchanged. The server also warns at startup when
+  a route's two tiers name the same target, and when an `llm_classifier` route
+  that selects escalation mode through its `escalation` table carries capability
+  keys that mode ignores.
+
 ## [0.3.0]
 
 Switchyard 0.3.0 builds on the native server and Rust library introduced in

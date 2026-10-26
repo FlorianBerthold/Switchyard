@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
     AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    SystemOneClient, TranslatingLlmClient,
+    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{ModelId, RoutedDecisionClient, RoutedLlmClient, WireFormat};
 
@@ -46,8 +46,7 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
         .filter_map(|client| client.api_key_env.clone())
         .collect();
     for client in config.decision_clients.values() {
-        let DecisionClientConfig::SystemOne { api_key_env, .. } = client;
-        variables.insert(api_key_env.clone());
+        variables.insert(client.api_key_env.clone());
     }
     if variables
         .iter()
@@ -421,7 +420,8 @@ impl DeploymentConfig {
             .iter()
             .map(|(name, config)| {
                 validate_value("decision client name", name)?;
-                let DecisionClientConfig::SystemOne {
+                let DecisionClientConfig {
+                    format,
                     endpoint,
                     api_key_env,
                     timeout_ms,
@@ -432,17 +432,20 @@ impl DeploymentConfig {
                     )));
                 }
                 let api_key = read_api_key(&format!("decision client {name}"), api_key_env)?;
-                let client = SystemOneClient::new(
-                    endpoint.0.clone(),
-                    api_key.clone(),
-                    Duration::from_millis(*timeout_ms),
-                )
+                let timeout = Duration::from_millis(*timeout_ms);
+                let client = match format {
+                    DecisionFormat::SystemOne => {
+                        SystemOneClient::new(endpoint.0.clone(), api_key.clone(), timeout)
+                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
+                    }
+                    DecisionFormat::OpenaiDecisions => {
+                        OpenAiDecisionClient::new(endpoint.0.clone(), api_key.clone(), timeout)
+                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
+                    }
+                }
                 .map_err(|error| RunnerError::configuration(error.to_string()))?;
                 provider_api_keys.push(api_key);
-                Ok((
-                    name.clone(),
-                    Arc::new(client) as Arc<dyn RoutedDecisionClient>,
-                ))
+                Ok((name.clone(), client))
             })
             .collect()
     }
@@ -766,13 +769,19 @@ enum ContextDiscovery {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
-enum DecisionClientConfig {
-    SystemOne {
-        endpoint: HttpBaseUrl,
-        api_key_env: String,
-        timeout_ms: u64,
-    },
+#[serde(deny_unknown_fields)]
+struct DecisionClientConfig {
+    format: DecisionFormat,
+    endpoint: HttpBaseUrl,
+    api_key_env: String,
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DecisionFormat {
+    SystemOne,
+    OpenaiDecisions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1157,12 +1166,32 @@ task_typing = false
     }
 
     #[test]
+    fn vgr_compaction_is_opt_in_from_toml() -> RunnerResult<()> {
+        for setting in ["", "compact_handoff = false", "compact_handoff = true"] {
+            let source = format!("{}\nagentic_handoff = true\n{setting}\n", vgr_config());
+            let parsed: DeploymentConfig = toml::from_str(&source).expect("valid VGR config");
+            let AlgorithmSpec::Vgr { config } = &parsed.routes["vgr"].algorithm else {
+                panic!("expected VGR route");
+            };
+            assert_eq!(config.compact_handoff, setting.ends_with("= true"));
+            assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vgr_route_builds_and_rejects_unsafe_configuration() -> RunnerResult<()> {
         let runner = runner_from_toml(&vgr_config())?;
         assert!(runner.route("switchyard/vgr").is_some());
 
         let compact = format!("{}\ncompact_handoff = true\n", vgr_config());
-        assert!(error_message(&compact).contains("unknown field `compact_handoff`"));
+        assert!(error_message(&compact).contains("compact_handoff requires agentic_handoff"));
+        let compact = format!("{compact}\nagentic_handoff = true\n");
+        assert!(
+            runner_from_toml(&compact)?
+                .route("switchyard/vgr")
+                .is_some()
+        );
 
         let identical_ids =
             vgr_config().replace("local_target = \"weak\"", "local_target = \"strong\"");
@@ -1175,6 +1204,11 @@ task_typing = false
         let missing_target =
             vgr_config().replace("local_target = \"weak\"", "local_target = \"missing\"");
         assert!(error_message(&missing_target).contains("unknown target missing"));
+
+        let zero_cooldown = format!("{}breaker_cooldown_seconds = 0\n", vgr_config());
+        assert!(
+            error_message(&zero_cooldown).contains("breaker_cooldown_seconds must be a positive")
+        );
         Ok(())
     }
 
