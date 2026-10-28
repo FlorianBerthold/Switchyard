@@ -95,21 +95,23 @@ jobs:
           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.publish == 'true')
         env:
           DEB_DEPLOY_SSH_KEY: ${{ secrets.DEB_DEPLOY_SSH_KEY }}
+          DEB_DEPLOY_HOST: ${{ vars.DEB_DEPLOY_HOST }}
         run: |
           set -euo pipefail
           test -n "$DEB_DEPLOY_SSH_KEY"
+          test -n "$DEB_DEPLOY_HOST"
           [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
 
           known_hosts=$HOME/.ssh/known_hosts
           test -f "$known_hosts"
           test ! -L "$known_hosts"
-          ssh-keygen -F deb01.corp.sub-net.at -f "$known_hosts" >/dev/null
+          ssh-keygen -F "$DEB_DEPLOY_HOST" -f "$known_hosts" >/dev/null
 
           shopt -s nullglob
           debs=(dist/switchyard-server_*_amd64.deb)
           test "${#debs[@]}" -eq 1
           deb_file=${debs[0]}
-          remote=reprepro@deb01.corp.sub-net.at
+          remote="reprepro@$DEB_DEPLOY_HOST"
           remote_file=/srv/repos/debian/incoming/switchyard-server-${GITHUB_RUN_ID}.deb
           ssh_opts=(
             -F /dev/null

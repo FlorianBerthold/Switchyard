@@ -5,7 +5,7 @@ schema_version = 1
 
 [llm_clients.gpu02_vllm]
 format = "openai_chat"
-base_url = "http://gpu02.corp.sub-net.at:8082/v1"
+base_url = "http://gpu02.example.internal:8082/v1"
 
 [targets.local]
 id = "local-qwen36-35b-a3b"

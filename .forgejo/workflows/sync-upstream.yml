@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           git config user.name "forgejo-actions"
-          git config user.email "actions@git.sub-net.at"
+          git config user.email "actions@sub-net.at"
 
           git remote add upstream https://github.com/NVIDIA-NeMo/Switchyard.git 2>/dev/null || true
           git fetch upstream main
@@ -42,7 +42,8 @@ jobs:
           fi
 
           if git merge --no-edit upstream/main; then
-            git push "https://x-access-token:${GH_TOKEN}@git.sub-net.at/${GITHUB_REPOSITORY}.git" main
+            forge="${GITHUB_SERVER_URL%/}"; forge="${forge#https://}"
+            git push "https://x-access-token:${GH_TOKEN}@${forge}/${GITHUB_REPOSITORY}.git" main
             echo "Merged upstream/main and pushed."
           else
             git merge --abort || true

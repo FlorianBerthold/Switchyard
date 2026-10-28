@@ -27,7 +27,7 @@ Maintainer: Sub-Net e.U. <florian.berthold@sub-net.at>
 Section: net
 Priority: optional
 Installed-Size: $(du -sk "$PKGROOT/usr" | cut -f1)
-Homepage: https://git.sub-net.at/Sub-Net/switchyard
+Homepage: https://git.exil.es/Sub-Net-Public/switchyard
 Description: Rust LLM routing proxy (NVIDIA NeMo Switchyard fork)
  Routes requests across providers, translates between OpenAI Chat,
  OpenAI Responses and Anthropic Messages APIs, and records Prometheus
