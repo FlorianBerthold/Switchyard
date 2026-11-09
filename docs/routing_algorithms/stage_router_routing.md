@@ -20,7 +20,7 @@ A tool-using agent's run moves through stages that call for different amounts of
 model capability. The built-in vocabulary is calibrated for coding agents: it
 recognizes file observation, mutation, planning, shell activity, and test results.
 
-For each LLM call, stage-router estimates the agent's state from the
+For each LLM call without an active hold, stage-router estimates the agent's state from the
 conversation's **tool-result history**, scoring signals in two directions:
 
 - **RECOVERY → capable**: `severity` (windowed error severity), `spinning` (deep
@@ -37,7 +37,7 @@ The axes are **corroborative**: the signed score is `tanh`-squashed to a
 confidence in `[0, 1]`. One maxed scoring dimension produces about `0.46`;
 corroborating evidence pushes confidence decisively past a `0.5` threshold.
 Repeated failures, critical-error severity, and context compaction are hard
-overrides to the capable tier. An active capable hold also bypasses the scorer.
+overrides to the capable tier. Active holds bypass signal extraction and scoring.
 Severity and test results come from tool output that ran something. The contents
 returned by the built-in read and search tools do not count, unless the tool
 reports a failure.
@@ -53,8 +53,10 @@ The routing decision for one turn:
 %%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 36, "rankSpacing": 38}}}%%
 flowchart TB
     start(["New turn"])
+    hold{"Active hold?"}
+    heldRoute(["Route to held tier<br/>confidence = 1.0"])
     history[/"Read tool-result history"/]
-    recovery{"Hard recovery signal<br/>or capable hold?"}
+    recovery{"Hard recovery signal?"}
     scorer["Compute signed tool-signal score"]
     band{"Outside the<br/>ambiguous band?"}
     classifier{"Usable classifier verdict?"}
@@ -63,7 +65,9 @@ flowchart TB
     classifierRoute(["Route by classifier verdict"])
     defaultRoute(["Route to picker default"])
 
-    start --> history
+    start --> hold
+    hold -->|Yes| heldRoute
+    hold -->|No| history
     history --> recovery
     recovery -->|Yes| capable
     recovery -->|No| scorer
@@ -81,14 +85,31 @@ flowchart TB
 
     class start,history input;
     class scorer process;
-    class recovery,band,classifier decision;
+    class hold,recovery,band,classifier decision;
     class capable capable;
-    class signalRoute,classifierRoute,defaultRoute outcome;
+    class heldRoute,signalRoute,classifierRoute,defaultRoute outcome;
 ```
 
-After a signal-driven capable decision, `capable_hold_turns` keeps recovery turns
-on that tier for up to two requests by default. A clean passing test clears the
-hold early. Set the value to `0` to disable it.
+Both pickers support `capable_hold_turns` (default `2`) and
+`efficient_hold_turns` (default `0` on standalone routes; composite's
+capable-first policy defaults to `-1`). A positive value holds that tier for the
+specified number of requests after a switch, excluding the switch request.
+Held requests do not restart the counter. A finite capable hold also starts or
+restarts on a signal-driven capable decision. Active holds return the selected
+tier at confidence `1.0` before extracting tool signals or scoring. The existing
+cascade then skips the fallback judge. Passing tests and errors do not end holds
+early, and held requests receive no handoff notes.
+
+Set either value to `0` to disable that hold, or `-1` to pin to that tier after
+switching into it. The initial selection does not activate a pin. Pins override
+later signals, including passing tests and critical errors, and skip the fallback
+judge. If both values are `-1`, the first tier switch pins its destination.
+Switches chosen by signals, the fallback judge, or the picker default all count.
+
+Holds use the existing session state and are separate for each agent ID. Supply
+a stable session ID across requests. A pin ends when that session state is cleared
+(including session completion, expiry, or a server restart). Values below `-1` or
+above `4294967295` are rejected.
 
 ## Pickers
 
@@ -229,15 +250,18 @@ required columns.
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
+| `capable_system_prompt` | unset | System prompt prepended for capable requests. |
+| `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | `3` | Trailing tool results the signals are computed over. |
-| `capable_hold_turns` | `2` | Requests kept on the capable tier after an escalation the signals or a hard override picked. `0` disables. |
+| `capable_hold_turns` | `2` | Requests kept on capable after switching to it; signal-driven capable decisions also start finite holds. `0` disables; `-1` pins after a switch. |
+| `efficient_hold_turns` | `0` | Requests kept on efficient after switching to it. `0` disables; `-1` pins after a switch. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
 | `tool_semantics.new` | `[]` | Domain tool names that count as neutral forward activity. |
 | `handoff_notes.escalation_note` | required in the table | Note handed to the capable tier when the signals or a hard override escalate. |
 | `handoff_notes.deescalation_note` | unset | Note handed to the efficient tier whenever the signals select it, with or without a capable turn before. |
-| `handoff_notes.only_on_wrong_signal_escalation` | `true` | `false` also adds the escalation note to capable-hold turns. |
+| `handoff_notes.only_on_wrong_signal_escalation` | `true` | When `true`, restricts escalation notes to signal-driven capable decisions. Held turns receive no notes with either setting. |
 | `classifier.target` | required in the table | Judge target. Not a routing destination. |
 | `classifier.base_threshold` | required for LLM judges | Lowest `p_solve` that still routes efficient. |
 | `classifier.threshold_step` | `0.0` | Added once for uncertain or unmatched verdicts, twice for unsupported. |
@@ -249,6 +273,7 @@ required columns.
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
+| `classifier.judge_deadline_ms` | unset | Whole-consultation bound in milliseconds on the judge call, response drain included. On expiry the judge counts as failed and `classifier.fail_open` applies. Must be at least `1`. |
 | `subagents` | unset | Separate policy for delegated sub-agent work. |
 
 `classifier.response_schema`, `classifier.policy`, and any `classifier.mode`
@@ -285,6 +310,7 @@ picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3          # optional, defaults to 3
 capable_hold_turns = 2          # optional, defaults to 2
+efficient_hold_turns = 0        # optional; -1 pins after switching to efficient
 ```
 
 Save as `routes.toml` and start the server:
@@ -294,6 +320,44 @@ switchyard-server --config routes.toml --port 4000
 ```
 
 This is the recommended default: routing on tool signals alone, no classifier.
+
+### Plan and execute
+
+To start with the capable model and keep using the efficient model after a
+switch, add this route to the [minimal configuration](#minimal-route):
+
+```toml
+[routes.plan_execute]
+id = "switchyard/plan-execute"
+type = "stage_router"
+capable_target = "capable"
+efficient_target = "efficient"
+picker = "capable_first"
+confidence_threshold = 0.0
+capable_hold_turns = 0
+efficient_hold_turns = -1
+capable_system_prompt = "Inspect the task and plan before modifying files."
+```
+
+With no tool history, Stage selects capable and adds the planning prompt.
+After successful writes, Stage can select efficient; critical failures can keep
+capable selected. A switch from capable to efficient starts a hold that keeps
+selecting efficient while the session state remains. Later tool errors do not
+end it. Only capable requests receive the planning prompt. See
+[How it works](#how-it-works) for scoring and hold behavior.
+
+Send requests to `switchyard/plan-execute` with the same
+`x-switchyard-session-id` from the first planning request onward. Include the
+full conversation, including the plan, tool calls, and results. For the Responses
+API, send that history in `input` and omit both `previous_response_id` and
+`conversation`. Known continuation IDs bypass Stage even with full input
+history. Send `x-switchyard-session-final: true` when the shared session ends to
+clear all of its agents' state.
+
+When migrating from the removed `plan_execute` type, use this recipe and replace
+`planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
+for the old judged handoff or reasoning-to-text conversion; keep the plan in
+ordinary conversation text so the executor receives it.
 
 ### Optional: custom tool semantics
 
@@ -342,7 +406,7 @@ note accompanies a signal-driven efficient decision.
 [routes.stage.handoff_notes]
 escalation_note = "the previous model was stalling; pick up the diagnosis"
 # deescalation_note = "..."          # optional
-# only_on_wrong_signal_escalation = true  # default; false also includes capable holds
+# only_on_wrong_signal_escalation = true  # default; held turns never receive notes
 ```
 
 Classifier and picker-default decisions do not add handoff notes.
@@ -404,7 +468,8 @@ the `stage router override` log line carries it for overrides:
 | Source | When |
 |---|---|
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
-| `capable_hold` | A recent escalation kept this recovery turn on the capable tier. |
+| `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
+| `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |
@@ -426,7 +491,7 @@ the `stage router override` log line carries it for overrides:
 
 - [Model Selection](model_selection.md): choose and check the two models before
   tuning the threshold.
-- [Architecture](../architecture.md): the end-to-end request lifecycle and
-  system boundaries.
+- [Mechanics of Libsy](../mechanics_of_libsy.md): the execution model and host responsibilities.
 - [TOML Schema](../reference/toml_schema.md#stage_router): the complete
   configuration reference.
+- [Tuning](../tuning/index.md): check your current route and compare candidate settings on your workload.

@@ -4,7 +4,7 @@
 //! Verification-gated routing: fail-closed capability derivation.
 //!
 //! Capabilities are never client-declared. They come from the router's own
-//! typing of the request, the attempt it produced locally, and its own reading
+//! typing of the request, the attempt it produced on the efficient tier, and its own reading
 //! of the tool results in the conversation. No client-reachable input selects
 //! a weaker regime than the default one; unsupported content and missing
 //! evidence select [`Branch::Unknown`], which never commits.
@@ -17,7 +17,7 @@ use self::text::ToolRecord;
 use crate::Result;
 use crate::algorithms::fall_through::FallThrough;
 use crate::algorithms::util::affinity::AffinityRouter;
-use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
+use crate::core::algorithm::{Algorithm, AnswerSummary, Driver, RoutingOutcome};
 
 mod compaction;
 mod config;
@@ -35,7 +35,7 @@ pub use safety::{BreakerConfig, KillSwitch};
 #[cfg(test)]
 mod tests;
 
-/// A verification-gated route between a local and a capable tier.
+/// A verification-gated route between an efficient and a capable tier.
 pub struct Vgr {
     route: FallThrough,
     classifier: Arc<runtime::VgrClassifier>,
@@ -45,7 +45,7 @@ impl Vgr {
     /// Validates and constructs a verification-gated route.
     pub fn new(config: VgrConfig) -> Result<Self> {
         config.validate()?;
-        let mut affinity = AffinityRouter::new().with_latch_only([config.targets.cloud.clone()]);
+        let mut affinity = AffinityRouter::new().with_latch_only([config.targets.capable.clone()]);
         let reason = if config.latch_escalation && config.mode != ServingMode::Shadow {
             "session_latched"
         } else {
@@ -61,10 +61,13 @@ impl Vgr {
             breaker: safety::CircuitBreaker::new(config.breaker),
             config,
         });
-        let route = route
-            .with_processor(affinity.clone())
-            .with_classifier(Arc::new(runtime::Held(affinity, reason)))
-            .with_classifier(classifier.clone());
+        // Shadow always serves the capable tier; only a VGR escalation should hold it there.
+        if classifier.config.mode != ServingMode::Shadow {
+            route = route
+                .with_processor(affinity.clone())
+                .with_classifier(Arc::new(runtime::Held(affinity, reason)));
+        }
+        let route = route.with_classifier(classifier.clone());
         Ok(Self { route, classifier })
     }
 }
@@ -76,28 +79,36 @@ impl Algorithm for Vgr {
     }
 
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        // The handoff note is written for the cloud tier, so a local stand-in gets the request
+        // The handoff note is written for the capable tier, so an efficient stand-in gets the request
         // as it arrived.
         let arrived = self
             .classifier
-            .local_may_stand_in(&request)
+            .efficient_may_stand_in(&request)
             .then(|| request.clone());
         let mut outcome = self.route.execute(driver, request).await?;
-        // Local answers are already buffered and have no fallback.
+        // Efficient answers are already buffered and have no fallback.
         outcome.selected_model_ids.truncate(1);
         let config = &self.classifier.config;
         if let Some(arrived) = arrived
             && outcome.response.is_none()
-            && outcome.selected_model_ids.first() == Some(&config.targets.cloud)
-            // The local tier may have failed while this request was routed.
-            && self.classifier.local_may_stand_in(&arrived)
+            && outcome.selected_model_ids.first() == Some(&config.targets.capable)
+            // The efficient tier may have failed while this request was routed.
+            && self.classifier.efficient_may_stand_in(&arrived)
         {
             outcome
                 .selected_model_ids
-                .push(config.targets.local.clone());
+                .push(config.targets.efficient.clone());
             outcome.fallback_request = Some(arrived);
         }
         Ok(outcome)
+    }
+
+    fn tracks_answers(&self) -> bool {
+        self.route.tracks_answers()
+    }
+
+    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+        self.route.observe_answer(session_id, answer).await;
     }
 }
 
@@ -154,7 +165,9 @@ fn derive_capabilities(
         tools: Some(ToolRecord::from_request(request)),
     };
 
-    if task_type == Some(TaskType::Answer) && !text::has_assistant_turn(&turns) {
+    // Typing abstains on a request that leans on earlier context, so a typed answer stands
+    // on its own; only tool use in the current user turn takes it off this branch.
+    if task_type == Some(TaskType::Answer) && !text::turn_has_tool_trajectory(request) {
         return Capabilities {
             tools: None,
             ..caps(

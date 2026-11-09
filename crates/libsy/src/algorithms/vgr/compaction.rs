@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Condenses local history into a recorded handoff digest.
+//! Condenses history from the efficient tier into a recorded handoff digest.
 //!
 //! Later requests reuse the digest only when their original history prefix
 //! matches. User updates and tool content are clipped, so the digest is lossy.
@@ -45,7 +45,7 @@ const RECENT_USER_TEXTS: usize = 2;
 /// requests of this user turn can be rewritten identically.
 ///
 /// Returns `false`, leaving the request untouched, when there is no task
-/// message with local work after it.
+/// message followed by work from the efficient tier.
 pub(super) fn compact(request: &mut Request, state: &mut State, note: &str) -> bool {
     let messages = &request.llm_request.messages;
     let start = turn_start(request);
@@ -273,25 +273,25 @@ mod tests {
     use switchyard_protocol::{LlmRequest, ToolCall, ToolResult};
 
     fn call(id: &str, command: &str) -> Message {
-        Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolCall(ToolCall {
+        Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
                 id: id.into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({ "command": command }),
             })],
-        }
+        )
     }
 
     fn result(id: &str, text: &str) -> Message {
-        Message {
-            role: Role::Tool,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: id.into(),
                 content: vec![ContentBlock::Text { text: text.into() }],
                 is_error: None,
             })],
-        }
+        )
     }
 
     fn session(steps: usize) -> Request {
@@ -339,11 +339,11 @@ mod tests {
         let mut state: State = serde_json::from_str(&saved).expect("restored routing state");
 
         let mut follow_up = session(12);
-        follow_up.llm_request.messages.push(call("cloud-1", "ls"));
+        follow_up.llm_request.messages.push(call("capable-1", "ls"));
         follow_up
             .llm_request
             .messages
-            .push(result("cloud-1", "a b"));
+            .push(result("capable-1", "a b"));
         reapply(&mut state, &mut follow_up).await;
 
         let messages = &follow_up.llm_request.messages;
@@ -440,9 +440,9 @@ mod tests {
 
     #[test]
     fn batched_results_are_paired_by_tool_call_id() {
-        let calls = Message {
-            role: Role::Assistant,
-            content: ["a", "b"]
+        let calls = Message::new(
+            Role::Assistant,
+            ["a", "b"]
                 .into_iter()
                 .map(|id| {
                     ContentBlock::ToolCall(ToolCall {
@@ -452,11 +452,11 @@ mod tests {
                     })
                 })
                 .collect(),
-        };
+        );
         for order in [["a", "b"], ["b", "a"]] {
-            let results = Message {
-                role: Role::Tool,
-                content: order
+            let results = Message::new(
+                Role::Tool,
+                order
                     .into_iter()
                     .map(|id| {
                         ContentBlock::ToolResult(ToolResult {
@@ -468,7 +468,7 @@ mod tests {
                         })
                     })
                     .collect(),
-            };
+            );
             let view = digest(&[calls.clone(), results]);
             assert!(view.contains("tool_a {}\nresult:\noutput_a"), "{view}");
             assert!(

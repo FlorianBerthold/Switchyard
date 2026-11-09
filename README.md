@@ -99,6 +99,9 @@ The standalone server is provided only for demos and local evaluation. It is not
 
 [Evaluate routing locally](docs/operations/local_evaluation.md) with the standalone server and your own model pool, then [verify routing is active](docs/operations/local_evaluation.md#verify-routing-is-active).
 
+The experimental [desktop and terminal quickstart](experimental/switchyard-desktop/README.md) covers
+local installation, coding-tool connections, sessions, usage, recovery, and uninstall.
+
 Agent-specific guides are available for [pi](docs/integrations/pi.md) and
 [Oh My Pi](docs/integrations/oh_my_pi.md).
 
@@ -115,7 +118,7 @@ Start with Auto. Choose Task, Execution, or Composite when you need more control
 
 Auto is a fixed preset in v0.3.0. It does not compare strategies at runtime. The TOML runner supports `type = "auto"`. In Rust, use `StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)` for the same preset.
 
-The [routing overview](docs/routing_algorithms/overview.md) retains the full catalogue, including [Plan/Execute](docs/routing_algorithms/plan_execute_routing.md), [escalation](docs/routing_algorithms/escalation_router_routing.md), [advisor](docs/routing_algorithms/advisor_gate_routing.md), [sub-agent](docs/routing_algorithms/subagent_routing.md), and [random](docs/routing_algorithms/random_routing.md) strategies. Integration support varies: check the gateway guide before choosing an algorithm.
+The [routing overview](docs/routing_algorithms/overview.md) lists all strategies, including the [Plan/Execute configuration for Stage](docs/routing_algorithms/stage_router_routing.md#plan-and-execute), [escalation](docs/routing_algorithms/escalation_router_routing.md), [advisor](docs/routing_algorithms/advisor_gate_routing.md), [sub-agent](docs/routing_algorithms/subagent_routing.md), and [random](docs/routing_algorithms/random_routing.md). Integration support varies: check the gateway guide before choosing an algorithm.
 
 [Prefill routing](docs/routing_algorithms/prefill_routing.md) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
 
@@ -127,9 +130,9 @@ For latency and routing overhead testing, see [Soak Testing](docs/operations/soa
 ### Further reading
 
 - [Benchmark setup and profiles](benchmark/README.md): run your own baseline and routing comparisons.
-- [Core concepts](docs/core_concepts.md): clients, targets, routes, and model IDs.
+- [Mechanics of Libsy](docs/mechanics_of_libsy.md): steps, model calls, and routing outcomes.
 - [TOML schema](docs/reference/toml_schema.md): configuration fields and defaults.
-- [Architecture](docs/architecture.md): libsy and runtime components.
+- [Rust crate reference](docs/reference/rust_api.md): core and optional integration crates.
 - [Installation](INSTALLATION.md): package and platform requirements.
 
 ## Components
@@ -161,9 +164,6 @@ Features and integrations recently merged into `main`.
 
 - **2026-10-12 · Bring Switchyard to TypeScript and Pi**\
   Select models in Node.js or try automatic routing through Pi’s virtual models. [TypeScript bindings →](bindings/typescript/README.md) · [Pi example →](examples/pi/README.md)
-
-- **2026-10-08 · Run Codex with Switchyard on macOS**\
-  Install a background router and Codex profile, then track usage and estimated savings from the menu bar. [Setup guide →](crates/switchyard-menubar/README.md)
 
 ## Community and license
 

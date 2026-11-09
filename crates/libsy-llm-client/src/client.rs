@@ -4,6 +4,7 @@
 //! [`TranslatingLlmClient`]: encode a neutral
 //! request, call the configured backend over HTTP, decode the neutral response.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::ready;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,8 +64,10 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     model_name: ModelId,
+    provider_model: Option<ModelId>,
     default_backend: Backend,
     other_backends: Option<Vec<Backend>>,
+    responses_reasoning: crate::ResponsesReasoningPolicy,
 }
 
 impl ModelConfig {
@@ -77,9 +80,26 @@ impl ModelConfig {
     ) -> Self {
         Self {
             model_name: model_name.into(),
+            provider_model: None,
             default_backend,
             other_backends,
+            responses_reasoning: crate::ResponsesReasoningPolicy::default(),
         }
+    }
+
+    /// Sets how Responses reasoning items are replayed to this model.
+    #[must_use]
+    pub fn with_responses_reasoning(mut self, policy: crate::ResponsesReasoningPolicy) -> Self {
+        self.responses_reasoning = policy;
+        self
+    }
+
+    /// Sends `provider_model` upstream in place of `model_name`. The client is still
+    /// called with `model_name`, so several entries can serve one provider model with
+    /// different backend settings.
+    pub fn with_provider_model(mut self, provider_model: impl Into<ModelId>) -> Self {
+        self.provider_model = Some(provider_model.into());
+        self
     }
 }
 
@@ -195,6 +215,15 @@ impl TranslatingLlmClient {
         })
     }
 
+    /// The model id sent upstream for `model`: its provider model when one is set,
+    /// otherwise `model` itself.
+    pub fn provider_model<'a>(&'a self, model: &'a ModelId) -> &'a ModelId {
+        self.model_to_config
+            .get(model)
+            .and_then(|config| config.provider_model.as_ref())
+            .unwrap_or(model)
+    }
+
     /// Whether `model` has a backend for `operation`.
     pub fn supports_auxiliary(&self, model: &ModelId, operation: AuxiliaryOperation) -> bool {
         self.backend_for(model, operation.wire_format()).is_some()
@@ -271,7 +300,7 @@ impl TranslatingLlmClient {
             metadata,
             ..
         } = request;
-        llm_request.model = Some(model.to_string());
+        llm_request.model = Some(self.provider_model(model).to_string());
         let http_response = self
             .send_encoded(
                 backend,
@@ -330,8 +359,9 @@ impl TranslatingLlmClient {
             .map_err(|error| LlmClientError::RequestEncoding(error.to_string()))?;
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`; force the resolved model so
-        // the upstream always sees the target id.
-        set_json_model(&mut body, model);
+        // the upstream always sees the provider model.
+        let upstream_model = self.provider_model(model);
+        set_json_model(&mut body, upstream_model);
         if matches!(backend, Backend::OpenAiResponses(_)) {
             sanitize_openai_responses_provider_body(&mut body);
         }
@@ -343,14 +373,38 @@ impl TranslatingLlmClient {
         }
         omit_configured_body_fields(&mut body, backend.omit_body_fields());
         merge_extra_body(&mut body, backend.extra_body());
+        if matches!(backend, Backend::OpenAiResponses(_)) {
+            self.model_to_config
+                .get(model)
+                .map(|config| config.responses_reasoning)
+                .unwrap_or_default()
+                .normalize(&mut body, backend.base_url(), model);
+        }
         // After the merge on purpose: the effort override must win over both the caller's
-        // value and any `reasoning` default a target set through `extra_body`.
-        apply_reasoning_effort(&mut body, backend);
+        // value and any `reasoning` default a target set through `extra_body`. Token counting
+        // does not depend on effort, and Anthropic's count endpoint may reject the field.
+        if matches!(endpoint, UpstreamEndpoint::Completion) {
+            apply_reasoning_effort(&mut body, backend);
+        }
+        if matches!(backend, Backend::OpenAiResponses(_)) {
+            normalize_codex_string_input(&backend.url(), &mut body);
+        }
         if matches!(backend, Backend::Anthropic(_)) {
             if nvidia_inference_api_backend(backend) {
                 strip_anthropic_tool_strict(&mut body);
             }
-            enable_anthropic_prompt_caching(&mut body);
+            enable_anthropic_prompt_caching(&mut body, llm_request.temporary_note_count);
+        }
+        if matches!(
+            backend,
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_)
+        ) {
+            enable_openai_guidance_caching(
+                &mut body,
+                wire_format,
+                upstream_model,
+                llm_request.temporary_note_count,
+            );
         }
         if matches!(backend, Backend::OpenAiChat(_)) {
             ensure_openai_stream_usage(&mut body);
@@ -358,7 +412,7 @@ impl TranslatingLlmClient {
         let streaming = endpoint.allows_streaming()
             && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let url = endpoint.url(backend);
-        record_gen_ai_request(&url, model, streaming);
+        record_gen_ai_request(&url, upstream_model, streaming);
 
         let result = self
             .send_with_retries(&url, backend, &body, metadata, model, streaming)
@@ -388,7 +442,14 @@ impl TranslatingLlmClient {
         streaming: bool,
     ) -> Result<EncodedResponse> {
         let max_retries = u64::from(backend.max_retries());
-        let max_attempts = max_retries + 1;
+        let max_attempts = max_retries
+            + 1
+            + u64::from(
+                matches!(backend, Backend::OpenAiChat(_))
+                    && body.get("chat_template_kwargs").is_some(),
+            );
+        let mut body = Cow::Borrowed(body);
+        let mut template_retry = false;
         let expires_at = backend
             .timeout()
             .map(|timeout| (tokio::time::sleep(timeout).deadline(), timeout));
@@ -414,9 +475,9 @@ impl TranslatingLlmClient {
                 "libsy.upstream_attempt",
                 model = %model,
                 wire_format = %backend.wire_format(),
-                attempt = attempt + 1,
+                attempt = attempt + 1 + u64::from(template_retry),
                 max_attempts,
-                retry = attempt > 0,
+                retry = attempt > 0 || template_retry,
                 openinference.span.kind = "CHAIN",
                 outcome = tracing::field::Empty,
                 status_code = tracing::field::Empty,
@@ -436,7 +497,7 @@ impl TranslatingLlmClient {
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(url, backend, body, metadata, model, streaming).await
+                    self.send_once(url, backend, body.as_ref(), metadata, model, streaming).await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -445,7 +506,7 @@ impl TranslatingLlmClient {
                     span.record("outcome", "ok");
                     span.record("status_code", response.status());
                     span.record("will_retry", false);
-                    if attempt > 0 {
+                    if attempt > 0 || template_retry {
                         metrics::record_retry_recovered();
                     }
                     return Ok(match response {
@@ -462,7 +523,12 @@ impl TranslatingLlmClient {
                     });
                 }
                 Err(failure) => {
-                    let will_retry = attempt < max_retries && failure.is_retryable();
+                    let retry_without_template = matches!(backend, Backend::OpenAiChat(_))
+                        && body.get("chat_template_kwargs")
+                            == Some(&json!({"enable_thinking": false}))
+                        && rejects_template_options(&failure.error);
+                    let will_retry =
+                        retry_without_template || (attempt < max_retries && failure.is_retryable());
                     span.record("outcome", "error");
                     if let Some(status) = failure.status {
                         span.record("status_code", status.as_u16());
@@ -472,6 +538,14 @@ impl TranslatingLlmClient {
                         return Err(failure.error);
                     }
 
+                    if retry_without_template {
+                        if let Some(object) = body.to_mut().as_object_mut() {
+                            object.remove("chat_template_kwargs");
+                        }
+                        template_retry = true;
+                        span.record("retry_delay_ms", 0_u64);
+                        continue;
+                    }
                     let delay = retry_delay(attempt, failure.retry_after);
                     span.record("retry_delay_ms", duration_millis(delay));
                     // Close the attempt span before sleeping so backoff is not attempt latency.
@@ -508,7 +582,15 @@ impl TranslatingLlmClient {
         let builder = apply_extra_headers(builder, backend);
         let builder = backend.apply_auth(builder);
 
-        let response = match builder.send().await {
+        let response = match async {
+            let request = builder.build()?;
+            if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
+                crate::payload_capture::record("request", || String::from_utf8_lossy(body));
+            }
+            client.execute(request).await
+        }
+        .await
+        {
             Ok(response) => response,
             Err(error) => {
                 metrics::record_upstream_attempt(None);
@@ -554,6 +636,7 @@ impl TranslatingLlmClient {
                 }
             };
             metrics::record_upstream_attempt(Some(status.as_u16()));
+            crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
             return Ok(EncodedResponse::Buffered {
                 status: status.as_u16(),
                 body: body.to_vec(),
@@ -596,8 +679,8 @@ impl TranslatingLlmClient {
     /// backend), and returns the neutral response.
     ///
     /// Resolution: `model_name` wins over `request.llm_request.model`; the
-    /// resolved name is both the outer map key and the model id written into the
-    /// request before translation. Missing models are invalid requests; unknown
+    /// resolved name is the outer map key, and its provider model is the model id
+    /// written into the request before translation. Missing models are invalid requests; unknown
     /// models or wire formats are configuration errors.
     pub async fn call_rewrite_model(
         &self,
@@ -616,7 +699,7 @@ impl TranslatingLlmClient {
             .ok_or_else(|| LlmClientError::InvalidRequest {
                 message: "no model given".to_string(),
             })?;
-        llm_request.model = Some(model_id.to_string());
+        llm_request.model = Some(self.provider_model(&model_id).to_string());
 
         let orig_format = metadata.as_ref().and_then(|m| m.wire_format);
         let wire_format = orig_format.unwrap_or(
@@ -726,8 +809,9 @@ impl TranslatingLlmClient {
         // one, else the request's own model. Mirrors `call_rewrite_model`'s own
         // resolution so the response names whoever answered.
         let served_model = model
-            .map(ModelId::to_string)
-            .or_else(|| llm_request.model.clone());
+            .cloned()
+            .or_else(|| llm_request.model.clone().map(ModelId::from))
+            .map(|model| self.provider_model(&model).to_string());
 
         let request = Request {
             llm_request,
@@ -771,6 +855,10 @@ impl TranslatingLlmClient {
 
 #[async_trait]
 impl RoutedLlmClient for TranslatingLlmClient {
+    fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
+        TranslatingLlmClient::provider_model(self, target)
+    }
+
     async fn call(&self, request: Request) -> Result<Response> {
         self.call_rewrite_model(request, None).await
     }
@@ -970,7 +1058,14 @@ pub(crate) fn convert_reqwest_error(error: reqwest::Error) -> LlmClientError {
     // Reqwest labels truncated or otherwise unreadable response bodies as decode
     // errors, so distinguish them from serde JSON failures at the call site.
     let error = error.without_url();
-    if error.is_timeout() {
+    // reqwest reports a connect-phase timeout as both `is_connect()` and
+    // `is_timeout()`. Check connect first: no request was sent on the failed
+    // connection, so it is a transport failure like a refused connection.
+    if error.is_connect() {
+        LlmClientError::Transport {
+            source: Box::new(error),
+        }
+    } else if error.is_timeout() {
         LlmClientError::Timeout {
             source: Box::new(error),
         }
@@ -1025,30 +1120,79 @@ fn set_json_model(body: &mut Value, model: &str) {
     }
 }
 
+// The Codex Responses endpoint requires item-list input even on the preserved-body path.
+fn normalize_codex_string_input(url: &str, body: &mut Value) {
+    let codex = reqwest::Url::parse(url).ok().is_some_and(|url| {
+        url.path()
+            .trim_end_matches('/')
+            .ends_with("/backend-api/codex/responses")
+    });
+    if codex && let Some(input @ Value::String(_)) = body.get_mut("input") {
+        let text = input.take();
+        *input = json!([{"type": "message", "role": "user", "content": text}]);
+    }
+}
+
+fn rejects_template_options(error: &LlmClientError) -> bool {
+    let LlmClientError::UpstreamHttp { status, body } = error else {
+        return false;
+    };
+    if !matches!(
+        *status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let message = match &parsed {
+        Some(_) => error
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        None => body,
+    }
+    .to_ascii_lowercase();
+    let field = error
+        .and_then(|error| error.get("param"))
+        .and_then(Value::as_str);
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str);
+    (field == Some("chat_template_kwargs") || message.contains("chat_template_kwargs"))
+        && (matches!(code, Some("unknown_parameter" | "unsupported_parameter"))
+            || [
+                "unrecognized request argument",
+                "unknown parameter",
+                "unsupported parameter",
+                "unexpected keyword argument",
+                "unknown field",
+                "unsupported field",
+                "extra inputs are not permitted",
+            ]
+            .iter()
+            .any(|phrase| message.contains(phrase)))
+}
+
 const CODEX_NAMESPACE_SEPARATOR: &str = "__";
 
 /// Rewrites a Responses body into the shape OpenAI-compatible providers accept.
 ///
 /// Codex extends Responses with namespace containers and namespaced function calls, and
-/// OpenAI-compatible providers expect a flat Responses tool namespace. The input also loses
-/// reasoning items that the provider cannot read.
+/// OpenAI-compatible providers expect a flat Responses tool namespace.
 fn sanitize_openai_responses_provider_body(body: &mut Value) {
     let Value::Object(object) = body else {
         return;
     };
-    let store_off = object.get("store") == Some(&Value::Bool(false));
-    sanitize_openai_responses_input_for_provider(object.get_mut("input"), store_off);
+    sanitize_openai_responses_input_for_provider(object.get_mut("input"));
     sanitize_openai_responses_tools_for_provider(object.get_mut("tools"));
     sanitize_openai_responses_tool_choice_for_provider(object.get_mut("tool_choice"));
 }
 
-/// Removes reasoning items that the provider cannot read and flattens namespaced function
-/// calls in the Responses `input` array.
-fn sanitize_openai_responses_input_for_provider(input: Option<&mut Value>, store_off: bool) {
+fn sanitize_openai_responses_input_for_provider(input: Option<&mut Value>) {
     let Some(Value::Array(items)) = input else {
         return;
     };
-    items.retain(|item| !is_unreadable_reasoning_item(item, store_off));
     for item in items {
         let Some(object) = item.as_object_mut() else {
             continue;
@@ -1056,28 +1200,6 @@ fn sanitize_openai_responses_input_for_provider(input: Option<&mut Value>, store
         if object.get("type").and_then(Value::as_str) == Some("function_call") {
             qualify_responses_function_name(object);
         }
-    }
-}
-
-/// Returns true for a reasoning item that an OpenAI provider would reject with 400.
-///
-/// A router can serve earlier steps of a turn from Claude and a later step from an OpenAI
-/// model, and the client replays Claude's reasoning items on every step. Two kinds fail:
-///
-/// - An item without `encrypted_content` (absent, null, or empty) when the request sets
-///   `store: false`. OpenAI treats the item's ID as a reference to stored reasoning and finds
-///   nothing. With `store` on, the ID can refer to stored reasoning, so the item is kept.
-/// - An item whose `encrypted_content` holds Anthropic thinking that Switchyard packed for a
-///   Responses client. OpenAI cannot decrypt it, whatever `store` is set to.
-fn is_unreadable_reasoning_item(item: &Value, store_off: bool) -> bool {
-    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
-        return false;
-    }
-    match item.get("encrypted_content").and_then(Value::as_str) {
-        Some(encrypted) if !encrypted.is_empty() => {
-            switchyard_translation::is_anthropic_thinking_envelope(encrypted)
-        }
-        _ => store_off,
     }
 }
 
@@ -1183,6 +1305,16 @@ fn strip_anthropic_incompatible_fields(body: &mut Value) {
     if let Value::Object(object) = body {
         object.remove("reasoning_effort");
         object.remove("context_management");
+        // `strict: false` is the default, and Bedrock rejects the field outright.
+        if let Some(Value::Array(tools)) = object.get_mut("tools") {
+            for tool in tools {
+                if let Value::Object(tool) = tool
+                    && tool.get("strict") == Some(&Value::Bool(false))
+                {
+                    tool.remove("strict");
+                }
+            }
+        }
     }
 }
 
@@ -1268,20 +1400,9 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
         return;
     };
     match backend {
-        Backend::OpenAiResponses(_) => {
-            // Responses nests effort under `reasoning` next to fields the caller may have set
-            // (`summary`, for example), so only the `effort` key is replaced. A `reasoning`
-            // value that is not an object is malformed and is replaced whole.
-            let reasoning = object
-                .entry("reasoning".to_string())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !reasoning.is_object() {
-                *reasoning = Value::Object(serde_json::Map::new());
-            }
-            if let Value::Object(reasoning) = reasoning {
-                reasoning.insert("effort".to_string(), Value::String(effort.to_string()));
-            }
-        }
+        // Responses nests effort under `reasoning`, Anthropic under `output_config`.
+        Backend::OpenAiResponses(_) => set_nested_effort(object, "reasoning", effort),
+        Backend::Anthropic(_) => set_nested_effort(object, "output_config", effort),
         Backend::OpenAiChat(_) => {
             // Chat Completions takes effort as a top-level field.
             object.insert(
@@ -1289,9 +1410,20 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
                 Value::String(effort.to_string()),
             );
         }
-        // Anthropic has no effort field (thinking is a token budget); the runner rejects the
-        // setting on Anthropic clients at load time, so this arm is unreachable in practice.
-        Backend::Anthropic(_) => {}
+    }
+}
+
+// Replaces only `effort` inside `key`, keeping fields the caller set next to it (`summary` or
+// `format`, for example). A non-object value there is malformed and is replaced whole.
+fn set_nested_effort(object: &mut serde_json::Map<String, Value>, key: &str, effort: &str) {
+    let container = object
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !container.is_object() {
+        *container = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(container) = container {
+        container.insert("effort".to_string(), Value::String(effort.to_string()));
     }
 }
 
@@ -1331,44 +1463,135 @@ fn count_cache_control_blocks(value: &Value) -> usize {
     }
 }
 
-// Marks the final message content block as the Anthropic prompt-cache breakpoint.
-fn enable_anthropic_prompt_caching(body: &mut Value) {
-    // Top-level cache control manages the final breakpoint and its TTL.
-    if body.get("cache_control").is_some() {
-        return;
-    }
-    // Abstain once the caller has spent the budget itself. Adding a fifth marker
-    // turns a request that was valid on arrival into an upstream HTTP 400, and a
-    // caller that placed four breakpoints deliberately needs them more than we
-    // need a fifth. When the final block is already marked this returns early
-    // and changes nothing, which is what the insert below would have done.
+// This helper marks the final caller content block before any temporary notes, if policy permits.
+fn enable_anthropic_prompt_caching(body: &mut Value, temporary_note_count: usize) {
+    // Anthropic rejects a fifth cache marker with HTTP 400.
+    // This check preserves the caller's markers when the request has reached that limit.
     if count_cache_control_blocks(body) >= MAX_CACHE_CONTROL_BLOCKS {
         return;
     }
-    let Some(content) = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-        .and_then(|message| message.get_mut("content"))
-    else {
+    // Requests with only a top-level `1h` policy can return HTTP 400.
+    // New block markers match the caller's TTL on turns with or without notes.
+    let marker = body
+        .get("cache_control")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"type":"ephemeral"}));
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    match content {
-        Value::String(text) => {
-            *content = serde_json::json!([{
-                "type": "text",
-                "text": std::mem::take(text),
-                "cache_control": {"type": "ephemeral"}
-            }]);
-        }
-        Value::Array(blocks) => {
-            if let Some(block) = blocks.last_mut().and_then(Value::as_object_mut) {
-                block
-                    .entry("cache_control".to_string())
-                    .or_insert_with(|| serde_json::json!({"type": "ephemeral"}));
+    let mut remaining = temporary_note_count;
+    // Temporary guidance is absent next turn, so the breakpoint must precede it.
+    for message in messages.iter_mut().rev() {
+        match message.get_mut("content") {
+            Some(content @ Value::String(_)) if remaining == 0 => {
+                let text = std::mem::take(content);
+                *content = serde_json::json!([{
+                    "type": "text", "text": text, "cache_control": marker
+                }]);
+                return;
             }
+            Some(Value::String(_)) => remaining = remaining.saturating_sub(1),
+            Some(Value::Array(blocks)) => {
+                if remaining >= blocks.len() {
+                    remaining -= blocks.len();
+                    continue;
+                }
+                let index = blocks.len() - remaining - 1;
+                if let Some(block) = blocks[index].as_object_mut() {
+                    block.entry("cache_control".to_string()).or_insert(marker);
+                }
+                return;
+            }
+            _ => {}
         }
-        _ => {}
+    }
+}
+
+// GPT-5.6 and GPT-6 cache writes end at selected message or content boundaries.
+// A temporary suffix needs a separate cache entry before it so the next request can reuse the prefix.
+fn enable_openai_guidance_caching(
+    body: &mut Value,
+    format: WireFormat,
+    model: &ModelId,
+    suffix: usize,
+) {
+    let name = model.as_str().rsplit('/').next().unwrap_or_default();
+    let supported = name == "gpt-5.6"
+        || name.starts_with("gpt-5.6-")
+        || name == "gpt-6"
+        || name.starts_with("gpt-6-")
+        || name.starts_with("gpt-6.");
+    // Explicit-only callers choose their write locations.
+    // This helper adds markers only for names recognized by its model-name check.
+    if suffix == 0
+        || !supported
+        || body
+            .pointer("/prompt_cache_options/mode")
+            .and_then(Value::as_str)
+            == Some("explicit")
+    {
+        return;
+    }
+    let key = if format == WireFormat::OpenAiResponses {
+        "input"
+    } else {
+        "messages"
+    };
+    let Some(items) = body.get_mut(key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let marker_count = items
+        .iter()
+        .map(|item| {
+            ["content", "output"]
+                .iter()
+                .filter_map(|key| item.get(key).and_then(Value::as_array))
+                .flatten()
+                .filter(|block| block.get("prompt_cache_breakpoint").is_some())
+                .count()
+        })
+        .sum::<usize>();
+    // Implicit mode reserves one of the four write slots for the provider's final breakpoint.
+    if marker_count >= 3 {
+        return;
+    }
+    let Some(prefix_len) = items.len().checked_sub(suffix) else {
+        return;
+    };
+    for item in items[..prefix_len].iter_mut().rev() {
+        let field = if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            "output"
+        } else if matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("user" | "tool" | "developer" | "system")
+        ) {
+            "content"
+        } else {
+            continue;
+        };
+        let Some(content) = item.get_mut(field) else {
+            continue;
+        };
+        if let Value::String(text) = content {
+            let text = std::mem::take(text);
+            let kind = if format == WireFormat::OpenAiResponses {
+                "input_text"
+            } else {
+                "text"
+            };
+            *content = serde_json::json!([{"type":kind,"text":text}]);
+        }
+        // Empty content arrays have no block to mark, so the search continues through earlier items.
+        if let Some(block) = content
+            .as_array_mut()
+            .and_then(|blocks| blocks.last_mut())
+            .and_then(Value::as_object_mut)
+        {
+            block
+                .entry("prompt_cache_breakpoint".to_string())
+                .or_insert_with(|| serde_json::json!({"mode":"explicit"}));
+            return;
+        }
     }
 }
 
@@ -1736,6 +1959,14 @@ mod tests {
         assert!(!convert_reqwest_error(error).to_string().contains("CANARY"));
     }
 
+    #[tokio::test]
+    async fn captured_request_build_failure_remains_a_configuration_error() {
+        let client = TranslatingLlmClient::new(&chat_map("://invalid")).unwrap();
+        let result =
+            crate::with_payload_capture(client.call(request_for(Some("gpt"), false))).await;
+        assert!(matches!(result, Err(LlmClientError::Configuration { .. })));
+    }
+
     #[test]
     fn nvidia_anthropic_tools_drop_unsupported_strict_field() {
         let backend = Backend::Anthropic(config("https://inference-api.nvidia.com"));
@@ -1755,14 +1986,21 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         });
         let mut body = caller_managed.clone();
-        enable_anthropic_prompt_caching(&mut body);
-        assert_eq!(body, caller_managed);
+        enable_anthropic_prompt_caching(&mut body, 0);
+        assert_eq!(body["cache_control"], caller_managed["cache_control"]);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{
+                "type": "text", "text": "hello",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }])
+        );
 
         let mut body = json!({
             "messages": [{"role": "user", "content": "hello"}]
         });
 
-        enable_anthropic_prompt_caching(&mut body);
+        enable_anthropic_prompt_caching(&mut body, 0);
 
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
@@ -1802,7 +2040,7 @@ mod tests {
         let mut body = body_at_the_cache_control_limit();
         assert_eq!(cache_control_blocks(&body), 4);
 
-        enable_anthropic_prompt_caching(&mut body);
+        enable_anthropic_prompt_caching(&mut body, 0);
 
         // Anthropic and Bedrock both reject a fifth marker with HTTP 400, which
         // would fail a request that was valid before it reached us.
@@ -1821,7 +2059,7 @@ mod tests {
         body["system"].as_array_mut().unwrap().pop();
         assert_eq!(cache_control_blocks(&body), 3);
 
-        enable_anthropic_prompt_caching(&mut body);
+        enable_anthropic_prompt_caching(&mut body, 0);
 
         assert_eq!(cache_control_blocks(&body), 4);
         assert_eq!(
@@ -2234,6 +2472,313 @@ mod tests {
         Ok(())
     }
 
+    // Covers both a translated request and an Anthropic caller's body sent as is.
+    #[tokio::test]
+    async fn anthropic_requests_drop_tool_strict_false()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "claude",
+            Backend::Anthropic(config(&server.uri())),
+            None,
+        )])?;
+        let schema = json!({"type": "object"});
+        let requests = [
+            (
+                WireFormat::OpenAiChat,
+                json!({
+                    "model": "client-facing",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [
+                        {"type": "function", "function": {"name": "loose", "parameters": schema, "strict": false}},
+                        {"type": "function", "function": {"name": "exact", "parameters": schema, "strict": true}}
+                    ]
+                }),
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                json!({
+                    "model": "client-facing",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [
+                        {"name": "loose", "input_schema": schema, "strict": false},
+                        {"name": "exact", "input_schema": schema, "strict": true}
+                    ]
+                }),
+            ),
+        ];
+        for (format, request) in requests {
+            client
+                .call_rewrite_model_raw(request, None, Some(&ModelId::from("claude")), format)
+                .await?;
+        }
+        for received in server.received_requests().await.unwrap_or_default() {
+            let body: Value = serde_json::from_slice(&received.body)?;
+            assert!(body["tools"][0].get("strict").is_none(), "{body}");
+            assert_eq!(body["tools"][1]["strict"], true, "{body}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn template_rejection_retries_once_without_changing_other_fields()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send>> {
+        for (message, reject_retry, omit) in [
+            (
+                "Unrecognized request argument supplied: chat_template_kwargs",
+                false,
+                false,
+            ),
+            (
+                "Unrecognized request argument supplied: chat_template_kwargs",
+                true,
+                false,
+            ),
+            (
+                "Invalid temperature for chat_template_kwargs request",
+                false,
+                false,
+            ),
+            (
+                "Unrecognized request argument supplied: chat_template_kwargs",
+                false,
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                    if body.get("chat_template_kwargs").is_some() || reject_retry {
+                        ResponseTemplate::new(400).set_body_json(json!({"error": {"message": message}}))
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "id": "1", "model": "gpt", "choices": [{"index": 0,
+                                "message": {"role": "assistant", "content": "yes"}, "finish_reason": "stop"}],
+                            "usage": {}
+                        }))
+                    }
+                }).mount(&server).await;
+            let fields = if omit {
+                BTreeSet::from(["chat_template_kwargs".into()])
+            } else {
+                BTreeSet::new()
+            };
+            let client = TranslatingLlmClient::new(&chat_map_with_omit_body_fields(
+                &format!("{}/v1", server.uri()),
+                fields,
+            ))?;
+            let raw = json!({"model": "gpt", "messages": [{"role": "user", "content": "judge"}],
+                "reasoning_effort": "none", "logprobs": true, "top_logprobs": 8,
+                "chat_template_kwargs": {"enable_thinking": false}});
+            let result = client
+                .call_rewrite_model_raw(
+                    raw.clone(),
+                    None,
+                    Some(&ModelId::from("gpt")),
+                    WireFormat::OpenAiChat,
+                )
+                .await;
+            let rejects_field = message.starts_with("Unrecognized");
+            assert_eq!(result.is_ok(), omit || (rejects_field && !reject_retry));
+            let calls = server.received_requests().await.ok_or("missing requests")?;
+            assert_eq!(calls.len(), if !omit && rejects_field { 2 } else { 1 });
+            for (index, call) in calls.iter().enumerate() {
+                let mut expected = raw.clone();
+                if omit || index > 0 {
+                    expected
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("chat_template_kwargs");
+                }
+                assert_eq!(serde_json::from_slice::<Value>(&call.body)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn template_compatibility_preserves_the_transient_retry_budget()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send>> {
+        let server = MockServer::start().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&count);
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                match observed.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert!(body.get("chat_template_kwargs").is_some());
+                        ResponseTemplate::new(422).set_body_json(json!({"error": {
+                            "code": "unsupported_parameter", "param": "chat_template_kwargs"
+                        }}))
+                    }
+                    1 => {
+                        assert!(body.get("chat_template_kwargs").is_none());
+                        ResponseTemplate::new(503).insert_header("retry-after", "0")
+                    }
+                    _ => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "1", "model": "gpt", "choices": [{"index": 0,
+                            "message": {"role": "assistant", "content": "yes"}, "finish_reason": "stop"}],
+                        "usage": {}
+                    })),
+                }
+            }).mount(&server).await;
+        let client =
+            TranslatingLlmClient::new(&chat_map_with_retries(&format!("{}/v1", server.uri()), 1))?;
+        client
+            .call_rewrite_model_raw(
+                json!({"model": "gpt", "messages": [{"role": "user", "content": "judge"}],
+                "chat_template_kwargs": {"enable_thinking": false}}),
+                None,
+                Some(&ModelId::from("gpt")),
+                WireFormat::OpenAiChat,
+            )
+            .await?;
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preserved_codex_string_input_is_normalized_at_the_client_boundary()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send>> {
+        for root in ["/backend-api/codex", "/v1"] {
+            for input in [
+                json!("hello"),
+                json!([{"role": "user", "content": "hello"}]),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path(format!("{root}/responses")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "resp_1", "object": "response", "model": "gpt", "status": "completed", "output": [], "usage": {}
+                    }))).expect(1).mount(&server).await;
+                let client =
+                    TranslatingLlmClient::new(&responses_map(&format!("{}{root}", server.uri())))?;
+                let raw = json!({"model": "client-name", "input": input,
+                    "instructions": "Be brief.", "store": false, "metadata": {"task": "judge"},
+                    "custom_field": {"keep": true}});
+                client
+                    .call_rewrite_model_raw(
+                        raw.clone(),
+                        None,
+                        Some(&ModelId::from("gpt")),
+                        WireFormat::OpenAiResponses,
+                    )
+                    .await?;
+                let mut expected = raw;
+                expected["model"] = json!("gpt");
+                if root == "/backend-api/codex" && input.is_string() {
+                    expected["input"] =
+                        json!([{"type": "message", "role": "user", "content": input}]);
+                }
+                let calls = server.received_requests().await.ok_or("missing requests")?;
+                assert_eq!(serde_json::from_slice::<Value>(&calls[0].body)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_counting_does_not_send_the_effort_override()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages/count_tokens"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 3})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut backend = config(&server.uri());
+        backend.reasoning_effort = Some("max".to_string());
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "claude",
+            Backend::Anthropic(backend),
+            None,
+        )])?;
+        let llm_request = switchyard_translation::decode_request(
+            WireFormat::AnthropicMessages,
+            &json!({"model": "claude", "messages": [{"role": "user", "content": "hi"}]}),
+        )?;
+        let request = Request {
+            llm_request,
+            raw_request: None,
+            metadata: None,
+        };
+        client
+            .call_auxiliary(
+                &ModelId::from("claude"),
+                request,
+                AuxiliaryOperation::AnthropicCountTokens,
+            )
+            .await?;
+        let received = server.received_requests().await.unwrap_or_default();
+        let body: Value = serde_json::from_slice(&received[0].body)?;
+        assert!(body.get("output_config").is_none(), "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_override_sets_anthropic_output_config_effort()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        let format = json!({"type": "json_schema", "schema": {"type": "object"}});
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "model": "claude",
+                "output_config": {"effort": "max", "format": format}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut backend = config(&server.uri());
+        backend.reasoning_effort = Some("max".to_string());
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "claude",
+            Backend::Anthropic(backend),
+            None,
+        )])?;
+        client
+            .call_rewrite_model_raw(
+                json!({
+                    "model": "client-facing",
+                    "max_tokens": 7,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "output_config": {"effort": "high", "format": format}
+                }),
+                None,
+                Some(&ModelId::from("claude")),
+                WireFormat::AnthropicMessages,
+            )
+            .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn extra_body_adds_defaults_without_overriding_the_request()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
@@ -2398,6 +2943,113 @@ mod tests {
                 WireFormat::AnthropicMessages,
             )
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_policy_preserves_replay_history()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        use crate::ResponsesReasoningPolicy::{Auto, Drop, PreserveEncrypted, PreservePlaintext};
+        let summary = json!([{"type": "summary_text", "text": "Check the parser."}]);
+        let history = json!([
+            {"type": "message", "role": "user", "content": "continue"},
+            {"type": "reasoning", "encrypted_content": "opaque", "content": [{"type": "reasoning_text", "text": "private"}]},
+            {"type": "reasoning", "id": "rs_stored", "status": "completed", "summary": []},
+            // GLM's plaintext forms, as Codex replays them.
+            {"type": "reasoning", "id": "rs_glm", "summary": summary, "encrypted_content": null},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Run the tests."}], "encrypted_content": ""},
+            {"type": "reasoning"},
+            {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+        ]);
+        // An explicit policy wins over the target. `Auto` follows the target.
+        let cases = [
+            (Auto, "openai/gpt-5", PreserveEncrypted),
+            (Auto, "nvidia/zai-org/glm-5.3-flash", PreservePlaintext),
+            (
+                PreserveEncrypted,
+                "nvidia/zai-org/glm-5.3-flash",
+                PreserveEncrypted,
+            ),
+            (Drop, "openai/gpt-5", Drop),
+        ];
+        for store in [Some(true), Some(false), None] {
+            for (policy, model, behavior) in cases {
+                for has_input_override in [false, true] {
+                    let server = MockServer::start().await;
+                    Mock::given(method("POST"))
+                        .and(path("/v1/responses"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                            "id": "resp_1", "object": "response", "model": "gpt",
+                            "status": "completed", "output": [],
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                        })))
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    let mut backend = config(&format!("{}/v1", server.uri()));
+                    if has_input_override {
+                        backend.omit_body_fields.insert("input".to_string());
+                        backend
+                            .extra_body
+                            .insert("input".to_string(), history.clone());
+                    }
+                    let client = TranslatingLlmClient::new(&[ModelConfig::new(
+                        model,
+                        Backend::OpenAiResponses(backend),
+                        None,
+                    )
+                    .with_responses_reasoning(policy)])?;
+                    let mut request = json!({"model": "switchyard", "input": history});
+                    if let Some(store) = store {
+                        request["store"] = json!(store);
+                    }
+                    client
+                        .call_rewrite_model_raw(
+                            request,
+                            None,
+                            Some(&ModelId::from(model)),
+                            WireFormat::OpenAiResponses,
+                        )
+                        .await?;
+                    let requests = server.received_requests().await.ok_or("missing requests")?;
+                    let body: Value = serde_json::from_slice(&requests[0].body)?;
+                    let stored = store != Some(false);
+                    let mut expected = vec![history[0].clone()];
+                    match behavior {
+                        // OpenAI reads its own payload and stored IDs, but rejects plaintext.
+                        PreserveEncrypted => {
+                            let indexes: &[usize] = if stored { &[1, 2, 3] } else { &[1] };
+                            for &index in indexes {
+                                let mut item = history[index].clone();
+                                item["content"] = json!([]);
+                                expected.push(item);
+                            }
+                        }
+                        // Other targets keep plaintext and lose payloads of unknown origin.
+                        PreservePlaintext => {
+                            let mut item = history[1].clone();
+                            item.as_object_mut()
+                                .ok_or("object")?
+                                .remove("encrypted_content");
+                            expected.push(item);
+                            if stored {
+                                expected.push(history[2].clone());
+                            }
+                            expected.extend([history[3].clone(), history[4].clone()]);
+                        }
+                        _ => {}
+                    }
+                    expected.extend([history[6].clone(), history[7].clone()]);
+                    assert_eq!(
+                        body["input"],
+                        json!(expected),
+                        "store={store:?}, policy={policy:?}, model={model}, replace={has_input_override}"
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2943,6 +3595,44 @@ mod tests {
         Ok(())
     }
 
+    // A connect that never completes sends nothing, like a refused connection.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connect_timeout_is_a_transport_error()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        // Linux drops SYNs once a listener's accept queue is full, so later
+        // connects hang like an upstream behind a dropping firewall.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let listener = socket.listen(0)?;
+        let addr = listener.local_addr()?;
+        let _queued: Vec<_> = (0..2)
+            .map(|_| {
+                std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+            })
+            .collect();
+
+        let mut client = TranslatingLlmClient::new(&chat_map(&format!("http://{addr}/v1")))?;
+        // Stands in for the OS connect timeout (30 s on Linux via reqwest's default
+        // TCP_USER_TIMEOUT); both surface as `is_connect() && is_timeout()`.
+        client.client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(100))
+            .build()?;
+
+        let Err(error) = client.call(request_for(Some("gpt"), false)).await else {
+            panic!("expected the connect to fail");
+        };
+        let LlmClientError::Transport { source } = error else {
+            panic!("expected Transport, got {error:?}");
+        };
+        let Some(source) = source.downcast_ref::<reqwest::Error>() else {
+            panic!("expected the reqwest connect-timeout source");
+        };
+        assert!(source.is_connect());
+        assert!(source.is_timeout());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn llama_cpp_context_overflow_400_is_mapped()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
@@ -3448,6 +4138,7 @@ mod tests {
     // kinds: items with an ID but no `encrypted_content` when the request sets `store: false`,
     // and items whose `encrypted_content` holds Anthropic thinking that Switchyard packed for
     // the client. The Responses leg must drop both and keep GPT's own encrypted reasoning.
+    // A non-OpenAI target instead keeps the plaintext and drops both payloads.
     #[tokio::test]
     async fn openai_responses_backend_drops_reasoning_the_provider_cannot_read()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
@@ -3470,8 +4161,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = TranslatingLlmClient::new(&responses_map(&format!("{}/v1", server.uri())))?;
-        let claude_reasoning = json!({
+        let mut claude_reasoning = json!({
             "type": "reasoning",
             "id": "rs_b99feb9a-763d-4f7f-b6b2-2c0199b47ded",
             "summary": [{"type": "summary_text", "text": "Read the files first."}],
@@ -3508,13 +4198,13 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
         ));
-        let gpt_reasoning = json!({
+        let mut gpt_reasoning = json!({
             "type": "reasoning",
             "id": "rs_gpt",
             "summary": [],
             "encrypted_content": "opaque-encrypted-reasoning"
         });
-        let empty_reasoning =
+        let mut empty_reasoning =
             json!({"type": "reasoning", "id": "rs_empty", "summary": [], "encrypted_content": ""});
         let user = json!({"type": "message", "role": "user", "content": "fix the build"});
         let call = json!({"type": "function_call", "call_id": "call_1", "name": "exec", "arguments": "{}"});
@@ -3529,16 +4219,26 @@ mod tests {
             empty_reasoning
         ]);
 
-        for store in [json!(false), json!(true)] {
-            let raw = json!({"model": "client-facing", "store": store, "input": input.clone()});
-            client
-                .call_rewrite_model_raw(
-                    raw,
-                    None,
-                    Some(&ModelId::from("gpt")),
-                    WireFormat::OpenAiResponses,
-                )
-                .await?;
+        let models = ["openai/gpt-5", "nvidia/zai-org/glm-5.3-flash"].map(|model| {
+            ModelConfig::new(
+                model,
+                Backend::OpenAiResponses(config(&format!("{}/v1", server.uri()))),
+                None,
+            )
+        });
+        let client = TranslatingLlmClient::new(&models)?;
+        for model in ["openai/gpt-5", "nvidia/zai-org/glm-5.3-flash"] {
+            for store in [json!(false), json!(true)] {
+                let raw = json!({"model": "client-facing", "store": store, "input": input.clone()});
+                client
+                    .call_rewrite_model_raw(
+                        raw,
+                        None,
+                        Some(&ModelId::from(model)),
+                        WireFormat::OpenAiResponses,
+                    )
+                    .await?;
+            }
         }
 
         let received = server
@@ -3549,6 +4249,49 @@ mod tests {
             .iter()
             .map(|request| serde_json::from_slice::<Value>(&request.body))
             .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(sent.len(), 4);
+        for request in &sent {
+            assert!(
+                request["input"]
+                    .as_array()
+                    .ok_or("expected input array")?
+                    .iter()
+                    .all(|item| !item["encrypted_content"]
+                        .as_str()
+                        .is_some_and(switchyard_translation::is_anthropic_thinking_envelope)),
+                "provider cannot read translated Anthropic reasoning"
+            );
+        }
+
+        // GLM keeps the plaintext beside the Anthropic envelope and drops GPT's payload.
+        let mut switchyard_plaintext = switchyard_reasoning.clone();
+        switchyard_plaintext
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("encrypted_content");
+        assert_eq!(
+            sent[2]["input"],
+            json!([user, claude_reasoning, switchyard_plaintext, call, output])
+        );
+        assert_eq!(
+            sent[3]["input"],
+            json!([
+                user,
+                claude_reasoning,
+                switchyard_plaintext,
+                call,
+                output,
+                empty_reasoning
+            ])
+        );
+
+        for item in [
+            &mut claude_reasoning,
+            &mut gpt_reasoning,
+            &mut empty_reasoning,
+        ] {
+            item["content"] = json!([]);
+        }
         // With `store: false`, only GPT's own encrypted reasoning survives.
         assert_eq!(sent[0]["input"], json!([user, call, output, gpt_reasoning]));
         // With `store: true`, IDs can refer to stored reasoning, but OpenAI still cannot
