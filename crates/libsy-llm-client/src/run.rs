@@ -27,8 +27,8 @@ use http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use switchyard_libsy::{
-    Algorithm, Call, CallDecision, LibsyError, OutcomeMetadata, Result, RoutingOutcome,
-    RuntimeModels, drive,
+    Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
+    RoutingOutcome, RuntimeModels, drive,
 };
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
@@ -69,7 +69,7 @@ pub async fn run(
     let outcome = match clients.stored_state_owner(&request) {
         Some(owner) => Ok(continue_on(owner, &algorithm_name, request)),
         None => {
-            drive(algorithm, request, models, {
+            drive(Arc::clone(&algorithm), request, models, {
                 let routing_observations = routing_observations.clone();
                 move |call| serve(routing_clients.clone(), call, routing_observations.clone())
             })
@@ -99,7 +99,7 @@ pub async fn run(
             .ok()
             .and_then(Response::served_model)
             .unwrap_or(&selected_model_id);
-        let served_model = served_model.clone();
+        let served_model = clients.provider_model(served_model).clone();
         metrics::observe_routed_request(&algorithm_name, &served_model, None, result)
     } else {
         let observe = |observation| {
@@ -112,6 +112,7 @@ pub async fn run(
             &algorithm_name,
             &outcome.request,
             outcome.fallback_request.as_ref(),
+            &outcome.candidate_requests,
             &outcome.selected_model_ids,
             &observe,
         )
@@ -121,7 +122,73 @@ pub async fn run(
     if let Some(observer) = &observer {
         observer(RunObservation::RoutingOverhead(overhead));
     }
-    result.map(|response| (selected_model_id, response))
+    let mut response = result?;
+    if algorithm.tracks_answers()
+        && let Some(session) = session_id(&outcome.request)
+    {
+        response = report_answer(algorithm, session, response).await;
+    }
+    Ok((selected_model_id, response))
+}
+
+fn session_id(request: &Request) -> Option<String> {
+    let session = request.metadata.as_ref()?.session_id.as_deref()?;
+    (!session.is_empty()).then(|| session.to_string())
+}
+
+/// Reports the served answer to the algorithm; a stream reports it before its final chunk
+/// so the client cannot send its next request first.
+async fn report_answer(
+    algorithm: Arc<dyn Algorithm>,
+    session: String,
+    mut response: Response,
+) -> Response {
+    let stream = match response.llm_response {
+        LlmResponse::Agg(aggregate) => {
+            algorithm
+                .observe_answer(&session, AnswerSummary::of(&aggregate))
+                .await;
+            response.llm_response = LlmResponse::Agg(aggregate);
+            return response;
+        }
+        LlmResponse::Stream(stream) => stream,
+    };
+    algorithm
+        .observe_answer(&session, AnswerSummary { final_reply: false })
+        .await;
+    let report = (algorithm, session, Some(ResponseAccumulator::new()));
+    response.llm_response = LlmResponse::Stream(Box::pin(stream::unfold(
+        (stream, report),
+        |(mut stream, (algorithm, session, mut accumulator))| async move {
+            let item = stream.next().await?;
+            let failed = match &item {
+                Err(_) => true,
+                Ok(event) => event
+                    .normalized()
+                    .iter()
+                    .any(|chunk| matches!(chunk, LlmResponseChunk::StreamError { .. })),
+            };
+            if failed {
+                accumulator = None;
+                algorithm
+                    .observe_answer(&session, AnswerSummary { final_reply: false })
+                    .await;
+            }
+            let mut stopped = false;
+            if let (Ok(event), Some(answer)) = (&item, accumulator.as_mut()) {
+                for chunk in event.normalized() {
+                    stopped |= matches!(chunk, LlmResponseChunk::MessageStop { .. });
+                    answer.push(chunk.clone());
+                }
+            }
+            if stopped && let Some(answer) = accumulator.take() {
+                let answer = AnswerSummary::of(&answer.finish());
+                algorithm.observe_answer(&session, answer).await;
+            }
+            Some((item, (stream, (algorithm, session, accumulator))))
+        },
+    )));
+    response
 }
 
 /// Run an algorithm to a routing decision without serving its terminal completion.
@@ -251,14 +318,17 @@ async fn call_first_available<'a>(
     algorithm: &str,
     request: &'a Request,
     fallback_request: Option<&'a Request>,
+    candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
 ) -> Result<(&'a Request, Response)> {
     for (index, target) in models.iter().enumerate() {
-        let request = match fallback_request {
-            Some(fallback) if index > 0 => fallback,
-            _ => request,
-        };
+        let request = candidate_requests
+            .get(target)
+            .unwrap_or(match fallback_request {
+                Some(fallback) if index > 0 => fallback,
+                _ => request,
+            });
         let prepared = clients.prepare_completion_request(request.clone(), target);
         match call_one(
             clients,
@@ -327,12 +397,13 @@ impl CallPhase {
         switchyard.candidate = index + 1,
         switchyard.candidate_count = count,
         switchyard.call_phase = phase.as_str(),
-        selected_model = %model_id,
+        selected_model = %clients.provider_model(model_id),
+        selected_target = %model_id,
         otel.kind = "client",
-        otel.name = %format_args!("chat {model_id}"),
+        otel.name = %format_args!("chat {}", clients.provider_model(model_id)),
         openinference.span.kind = "LLM",
         gen_ai.operation.name = "chat",
-        gen_ai.request.model = %model_id,
+        gen_ai.request.model = %clients.provider_model(model_id),
         gen_ai.request.stream = tracing::field::Empty,
         gen_ai.request.temperature = tracing::field::Empty,
         gen_ai.request.top_p = tracing::field::Empty,
@@ -349,6 +420,7 @@ impl CallPhase {
         gen_ai.usage.output_tokens = tracing::field::Empty,
         gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
         gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_creation_1h.input_tokens = tracing::field::Empty,
         gen_ai.usage.reasoning.output_tokens = tracing::field::Empty,
         outcome = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
@@ -404,7 +476,12 @@ async fn call_one(
     let result = if is_routing {
         result
     } else {
-        metrics::observe_routed_request(algorithm, model_id, Some(duration), result)
+        metrics::observe_routed_request(
+            algorithm,
+            clients.provider_model(model_id),
+            Some(duration),
+            result,
+        )
     };
     observe(ModelCallObservation {
         selected_model: model_id.clone(),
@@ -768,6 +845,12 @@ impl ClientRouter {
         self
     }
 
+    /// Resolves a target for model telemetry, including calls that fail before a response.
+    fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
+        self.route(target)
+            .map_or(target, |client| client.provider_model(target))
+    }
+
     /// The client that serves `model`.
     ///
     /// Errors with [`LlmClientError::Configuration`] when the router maps models and has no
@@ -992,10 +1075,12 @@ impl ClientRouter {
             return Ok(());
         }
         let mut segment = input.messages.to_vec();
-        segment.extend(response.outputs.iter().map(|output| Message {
-            role: output.role,
-            content: output.content.clone(),
-        }));
+        segment.extend(
+            response
+                .outputs
+                .iter()
+                .map(|output| Message::new(output.role, output.content.clone())),
+        );
         let history = Arc::new(MessageHistory::new(
             input.parent.clone(),
             Arc::from(segment),
@@ -1187,6 +1272,7 @@ mod tests {
                         LlmResponseChunk::StreamError {
                             message: "stream failed".to_string(),
                         },
+                        LlmResponseChunk::MessageStop { reason: Some("stop".into()) },
                     ])),
                 };
             }
@@ -1252,13 +1338,13 @@ mod tests {
             Err(LlmClientError::Configuration { .. })
         ));
         let mixed: DecisionRequest = serde_json::from_value(json!({
-            "model": "judge", "context": {"task": "A simple task"},
+            "model": "judge", "input": [Message::text(Role::User, "A simple task")],
             "questions": {
                 "boolean": {"instructions": "Is it simple?", "kind": {"type": "boolean", "data": {
                     "true_description": ["Simple"], "false_description": null
                 }}},
-                "route": {"instructions": {"task": "Choose"}, "kind": {"type": "choice", "data": {
-                    "options": [{"id": "advantage", "description": "A wins"}, {"id": "no_advantage"}]
+                "route": {"instructions": "Choose", "kind": {"type": "choice", "data": {
+                    "options": [{"id": "capable", "description": "A wins"}, {"id": "efficient", "description": "B wins"}]
                 }}},
                 "score": {"instructions": "Rate difficulty", "kind": {"type": "score", "data": {
                     "levels": ["Easy", {"description": "Hard"}]
@@ -1269,8 +1355,8 @@ mod tests {
             "model": "jev-1.13.0", "usage": {"input_tokens": 42, "output_tokens": 3},
             "answers": {
                 "boolean": {"type": "noul", "noul": 0.9},
-                "route": {"type": "choice", "choice": "no_advantage", "confidence": 0.7,
-                    "probabilities": {"advantage": 0.2, "no_advantage": 0.8}},
+                "route": {"type": "choice", "choice": "efficient", "confidence": 0.7,
+                    "probabilities": {"capable": 0.2, "efficient": 0.8}},
                 "score": {"type": "score", "score": 0.6, "confidence": 0.3,
                     "legend": {"0": "Easy", "1": {"description": "Hard"}},
                     "probabilities": {"1": 0.6, "0": 0.4}}
@@ -1280,11 +1366,11 @@ mod tests {
             .and(path("/v1/systemone"))
             .and(header("authorization", "Bearer test-key"))
             .and(body_partial_json(json!({
-                "model": "judge", "state": mixed.context,
+                "model": "judge", "state": mixed.input,
                 "questions": {
                     "boolean": {"type": "noul", "criteria": {"true": ["Simple"]}},
-                    "route": {"type": "choice", "instructions": {"task": "Choose"},
-                        "criteria": {"advantage": "A wins", "no_advantage": null}},
+                    "route": {"type": "choice", "instructions": "Choose",
+                        "criteria": {"capable": "A wins", "efficient": "B wins"}},
                     "score": {"type": "score", "criteria": ["Easy", {"description": "Hard"}]}
                 }
             })))
@@ -1326,7 +1412,7 @@ mod tests {
             (
                 "route",
                 json!({"type": "choice", "choice": "unknown-option",
-                    "probabilities": {"advantage": 0.2, "no_advantage": 0.8}}),
+                    "probabilities": {"capable": 0.2, "efficient": 0.8}}),
             ),
             ("score", json!({"type": "score", "score": -0.1})),
             (
@@ -1376,13 +1462,8 @@ mod tests {
                 LlmClassifierConfig::Capability {
                     config: TaskClassifierConfig {
                         judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig {
-                            cutoff: 0.4,
-                            instructions: None,
-                            candidates: BTreeMap::from([
-                                ("a".into(), "capable".into()),
-                                ("b".into(), "efficient".into()),
-                            ]),
-                            evidence: json!({}),
+                            cutoff: Some(0.4),
+                            ..DecisionJudgeConfig::default()
                         }),
                         ..TaskClassifierConfig::default()
                     },
@@ -1537,6 +1618,119 @@ mod tests {
             RunObservation::RoutingOverhead(_)
         ));
         assert_eq!(observations.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn served_answer_is_reported_before_the_client_sees_it_end() -> Result<()> {
+        #[derive(Default)]
+        struct ReportingAlgorithm {
+            answers: Mutex<Vec<(String, bool)>>,
+            tracking: bool,
+        }
+
+        #[async_trait]
+        impl Algorithm for ReportingAlgorithm {
+            fn name(&self) -> &str {
+                "reporting_test"
+            }
+
+            async fn route(
+                self: Arc<Self>,
+                _driver: Driver,
+                request: Request,
+            ) -> Result<RoutingOutcome> {
+                Ok(RoutingOutcome::route_to("weak".into(), Vec::new(), request))
+            }
+
+            fn tracks_answers(&self) -> bool {
+                self.tracking
+            }
+
+            async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+                self.answers
+                    .lock()
+                    .push((session_id.to_string(), answer.final_reply));
+            }
+        }
+
+        assert!(!CandidateAlgorithm {}.tracks_answers());
+        for (tracking, first, final_reply, cancel) in [
+            (false, FirstOutcome::StreamSuccess, true, false),
+            (true, FirstOutcome::StreamSuccess, true, false),
+            (true, FirstOutcome::MidStreamError, false, false),
+            (true, FirstOutcome::StreamSuccess, false, true),
+        ] {
+            let algorithm = Arc::new(ReportingAlgorithm {
+                tracking,
+                ..Default::default()
+            });
+            let client = Arc::new(CandidateClient {
+                calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                first,
+            });
+            let request = Request {
+                metadata: Some(switchyard_protocol::Metadata {
+                    session_id: Some("session-1".to_string()),
+                    ..Default::default()
+                }),
+                ..request()
+            };
+            let (_, response) = run(
+                algorithm.clone(),
+                ClientRouter::single(client),
+                request,
+                to_category_map(&["weak"]),
+                None,
+            )
+            .await?;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected a streamed answer");
+            };
+            if !tracking {
+                assert!(algorithm.answers.lock().is_empty());
+                while let Some(item) = stream.next().await {
+                    assert!(item.is_ok());
+                }
+                assert!(algorithm.answers.lock().is_empty());
+                continue;
+            }
+            if cancel {
+                stream.next().await;
+                drop(stream);
+                assert_eq!(
+                    *algorithm.answers.lock(),
+                    [("session-1".to_string(), false)]
+                );
+                continue;
+            }
+            while let Some(item) = stream.next().await {
+                let stops = item.as_ref().is_ok_and(|event| {
+                    event
+                        .normalized()
+                        .iter()
+                        .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }))
+                });
+                if stops {
+                    assert_eq!(algorithm.answers.lock().len(), 2);
+                }
+            }
+            assert_eq!(
+                *algorithm.answers.lock(),
+                if final_reply {
+                    vec![
+                        ("session-1".to_string(), false),
+                        ("session-1".to_string(), true),
+                    ]
+                } else {
+                    vec![
+                        ("session-1".to_string(), false),
+                        ("session-1".to_string(), false),
+                    ]
+                }
+            );
+        }
         Ok(())
     }
 
@@ -1942,16 +2136,16 @@ mod tests {
             .extensions
             .fields
             .insert("previous_response_id".to_string(), json!("msg_stream"));
-        follow.llm_request.messages = vec![Message {
-            role: Role::Tool,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        follow.llm_request.messages = vec![Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: "toolu_stream".to_string(),
                 content: vec![ContentBlock::Text {
                     text: "ready".to_string(),
                 }],
                 is_error: None,
             })],
-        }];
+        )];
         assert!(clients.stored_state_owner(&follow).is_none());
         response
             .llm_response
@@ -2567,6 +2761,58 @@ mod tests {
         tokio::time::resume();
 
         assert_eq!(call(client).await?, ["weak", "weak", "weak", "strong"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_connection_falls_back_to_the_next_candidate() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "answer",
+                "model": "strong",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let backend = |base_url: String| {
+            Backend::OpenAiChat(HttpBackendConfig {
+                base_url,
+                api_key: None,
+                forward_auth: false,
+                extra_headers: BTreeMap::new(),
+                extra_body: BTreeMap::new(),
+                omit_body_fields: BTreeSet::new(),
+                reasoning_effort: None,
+                max_retries: 0,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
+            })
+        };
+        let client = Arc::new(
+            TranslatingLlmClient::new(&[
+                // Nothing listens on port 1, so the connection is refused.
+                ModelConfig::new("weak", backend("http://127.0.0.1:1/v1".to_string()), None),
+                ModelConfig::new("strong", backend(format!("{}/v1", server.uri())), None),
+            ])
+            .map_err(|error| LibsyError::external("building test client", error))?,
+        );
+        let (_, response) = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client),
+            request(),
+            to_category_map(&["weak", "strong"]),
+            None,
+        )
+        .await?;
+
+        assert_eq!(response.served_model().map(ModelId::as_str), Some("strong"));
         Ok(())
     }
 

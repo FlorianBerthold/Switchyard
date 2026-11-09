@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 use switchyard_protocol::{ContentBlock, InstructionBlock, Message, Request, Role, ToolResult};
 
-use crate::algorithms::util::affinity::{initiated_by_user, is_user_turn};
+use crate::algorithms::util::affinity::{initiated_by_user, is_turn_context, is_user_turn};
 use crate::algorithms::util::tool_signals::classify_text;
 
 /// One flattened turn: instructions first, then messages.
@@ -78,7 +78,7 @@ pub(super) fn turns(request: &Request) -> (Vec<Turn>, bool) {
     for InstructionBlock { role, content } in &request.llm_request.instructions {
         push(*role, content);
     }
-    for Message { role, content } in &request.llm_request.messages {
+    for Message { role, content, .. } in &request.llm_request.messages {
         push(*role, content);
     }
     (flattened, unsupported)
@@ -115,10 +115,6 @@ pub(super) fn newest_prompt_is_blank(request: &Request) -> bool {
         })
 }
 
-pub(super) fn has_assistant_turn(turns: &[Turn]) -> bool {
-    turns.iter().any(|turn| turn.role == Role::Assistant)
-}
-
 /// Whether the conversation contains an executed or proposed tool step.
 pub(super) fn has_tool_trajectory(request: &Request) -> bool {
     request.llm_request.messages.iter().any(is_tool_step)
@@ -132,7 +128,12 @@ pub(super) fn has_tool_trajectory(request: &Request) -> bool {
 pub(super) fn starts_user_turn(messages: &[Message], index: usize) -> bool {
     let (Some(message), Some(previous)) = (
         messages.get(index),
-        index.checked_sub(1).and_then(|i| messages.get(i)),
+        messages.get(..index).and_then(|previous| {
+            previous
+                .iter()
+                .rev()
+                .find(|message| !is_turn_context(message))
+        }),
     ) else {
         return false;
     };
@@ -216,14 +217,14 @@ pub(super) fn clip_mid(text: &str, budget: usize, head_frac: f64) -> String {
     format!("{head_text}\n...[{omitted} chars omitted]...\n{tail_text}")
 }
 
-/// Detects heuristic code/test markers in the local attempt.
+/// Detects heuristic code/test markers in the efficient attempt.
 pub(super) fn observed_hardening(attempt: &str) -> bool {
     CODE_ACTIVITY
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(attempt))
 }
 
-/// Detects tool transcript labels and JSON tool-call fields in the local attempt.
+/// Detects tool transcript labels and JSON tool-call fields in the efficient attempt.
 pub(super) fn observed_tool_activity(attempt: &str) -> bool {
     TOOL_ACTIVITY
         .as_ref()
