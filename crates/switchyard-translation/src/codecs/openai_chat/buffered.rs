@@ -1119,6 +1119,9 @@ fn copy_openai_chat_request_extensions(
     for field in [
         // Template switches for llama.cpp, vLLM and SGLang, such as `enable_thinking`.
         "chat_template_kwargs",
+        // Sub-Net: reasoning-language prefix injected after the think-start token
+        // by the Pennyroyal sglang fork; pass through byte-identical.
+        "reasoning_prefix",
         "metadata",
         "parallel_tool_calls",
         "prompt_cache_key",

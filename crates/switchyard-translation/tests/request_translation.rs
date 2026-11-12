@@ -124,6 +124,23 @@ fn normalized_chat_requests_forward_chat_template_kwargs() -> TestResult {
     Ok(())
 }
 
+// Sub-Net: the reasoning-language prefix must survive the rebuild path
+// (preservation disabled), not just exact replay.
+#[test]
+fn reasoning_prefix_survives_a_rebuild() -> TestResult {
+    let engine = TranslationEngine::default();
+    let mut request = switchyard_translation::LlmRequest::default();
+    request.extensions.fields.insert(
+        "reasoning_prefix".into(),
+        json!("好的，我用中文来思考。"),
+    );
+    let body = engine
+        .encode_request(WireFormat::OpenAiChat, &request, &normalized_policy())?
+        .body;
+    assert_eq!(body["reasoning_prefix"], json!("好的，我用中文来思考。"));
+    Ok(())
+}
+
 #[test]
 fn anthropic_server_tools_survive_request_reconstruction() -> TestResult {
     use switchyard_translation::{InstructionBlock, Role, Tool};
@@ -599,6 +616,7 @@ fn openai_target_prompt_preserves_native_request_fields() -> TestResult {
                 "frequency_penalty": 0.2,
                 "presence_penalty": 0.3,
                 "seed": 7,
+                "reasoning_prefix": "好的，我用中文来思考。",
                 "prediction": {"type": "content", "content": "prefix"},
                 "verbosity": "low",
                 "functions": [{"name": "legacy", "parameters": {"type": "object"}}],
