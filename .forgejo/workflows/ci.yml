@@ -41,8 +41,9 @@ jobs:
           command -v cmake >/dev/null || { apt-get update && apt-get install -y cmake; }
           rustc --version
           cargo --version
-          cmake --version | head -1
-          dpkg-deb --version | head -1
+          # sed -n '1p' drains fully; head -1 under pipefail SIGPIPEs the producer (exit 141).
+          cmake --version | sed -n '1p'
+          dpkg-deb --version | sed -n '1p'
 
       - name: Run Rust test suite
         run: |
