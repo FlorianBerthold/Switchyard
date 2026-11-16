@@ -36,6 +36,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The standalone `switchyard-server` now binds to `127.0.0.1` by default.
+  Existing deployments that accept remote clients must add `--host 0.0.0.0`.
+  The provided Docker image and `dev-server/switchyard.service` set this explicitly.
+- **VGR escalates sooner after a tool error** - chat steps skip verification,
+  and steps typed as chat skip the efficient attempt (`chat_after_tool_error`).
 - **TypeScript composite stage profiles** - `CompositeRouter` options take
   `stage.efficient_first` and `stage.capable_first` profiles in place of
   `efficient_first_threshold`, `capable_first_threshold`, and
@@ -67,6 +72,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Windowed classifiers drop empty history turns** - with `recent_turn_window`
+  set, an assistant turn that holds only reasoning, as an OpenAI Chat message
+  with `reasoning_content` and no `content` decodes, is left out of the judge
+  request. Before, it reached the judge as an assistant message with empty text,
+  and an Anthropic Messages judge rejected the request with HTTP 400, which
+  failed the client request.
 - **Responses reasoning history reaches non-OpenAI targets** - the default
   `responses_reasoning` is now `"auto"`. Targets other than OpenAI keep plaintext
   reasoning `summary` and `content` in place, for any `store` value. Before, it
