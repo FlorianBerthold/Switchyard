@@ -43,6 +43,19 @@ impl FormatCodec for OpenAiChatCodec {
 
     fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
         let body = object(body, "$")?;
+        if let Some(n) = body.get("n") {
+            let n = n.as_u64().ok_or_else(|| TranslationError::InvalidValue {
+                path: "$.n".to_string(),
+                message: "expected a non-negative integer".to_string(),
+            })?;
+            if n > 1 {
+                return Err(TranslationError::InvalidValue {
+                    path: "$.n".to_string(),
+                    message: "multiple OpenAI Chat choices are not supported; set `n` to 1"
+                        .to_string(),
+                });
+            }
+        }
         let mut diagnostics = Vec::new();
         let mut request = LlmRequest {
             model: body
@@ -127,14 +140,6 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                 }
                 if role == Role::Tool {
-                    let text = content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
                     let tool_call_id = message
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -144,7 +149,7 @@ impl FormatCodec for OpenAiChatCodec {
                         Role::User,
                         vec![ContentBlock::ToolResult(ToolResult {
                             tool_call_id,
-                            content: vec![ContentBlock::Text { text }],
+                            content,
                             is_error: message.get("is_error").and_then(Value::as_bool),
                         })],
                     ));
@@ -428,9 +433,41 @@ impl FormatCodec for OpenAiChatCodec {
             });
         }
         let output = response.first_output();
-        let content = output
-            .map(|output| text_from_blocks(&output.content, ""))
+        let mut content = String::new();
+        let mut refusal = None::<String>;
+        let mut url_citations = output
+            .map(|output| output.url_citations.clone())
             .unwrap_or_default();
+        let mut content_offset = 0;
+        if let Some(output) = output {
+            for block in &output.content {
+                match block {
+                    ContentBlock::Text { text } => {
+                        content.push_str(text);
+                        content_offset += text.chars().count();
+                    }
+                    ContentBlock::Refusal { text } => {
+                        refusal.get_or_insert_with(String::new).push_str(text);
+                        let refusal_len = text.chars().count();
+                        // IR offsets include refusal text; Chat content excludes it.
+                        for citation in &mut url_citations {
+                            citation.start_index -= refusal_len
+                                .min(citation.start_index.saturating_sub(content_offset));
+                            citation.end_index -=
+                                refusal_len.min(citation.end_index.saturating_sub(content_offset));
+                        }
+                        url_citations.retain(|citation| citation.start_index < citation.end_index);
+                    }
+                    ContentBlock::Unknown { raw, .. } => {
+                        if let Some(text) = raw.as_str() {
+                            content.push_str(text);
+                            content_offset += text.chars().count();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let tool_calls = output
             .map(|output| {
                 output
@@ -452,16 +489,18 @@ impl FormatCodec for OpenAiChatCodec {
             .unwrap_or_default();
         let mut message = json!({
             "role": "assistant",
-            "content": if content.is_empty() && !tool_calls.is_empty() {
+            "content": if content.is_empty() && (!tool_calls.is_empty() || refusal.is_some()) {
                 Value::Null
             } else {
                 Value::String(content)
             },
         });
-        if let Some(output) = output.filter(|output| !output.url_citations.is_empty()) {
+        if let Some(refusal) = refusal {
+            message["refusal"] = Value::String(refusal);
+        }
+        if !url_citations.is_empty() {
             message["annotations"] = Value::Array(
-                output
-                    .url_citations
+                url_citations
                     .iter()
                     .map(|citation| json!({"type": "url_citation", "url_citation": citation}))
                     .collect(),
@@ -845,7 +884,7 @@ pub(crate) fn decode_openai_tool_call(
 /// Parses stringified tool-call arguments when possible.
 pub(crate) fn parse_arguments(value: &Value) -> Value {
     match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({"raw": text})),
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }
 }
