@@ -24,9 +24,17 @@ const ORIGIN_HEADER: &str = "x-switchyard-origin";
 const TASK_HEADER: &str = "x-switchyard-intake-task";
 const TRIAL_ID_HEADER: &str = "x-switchyard-trial-id";
 
+/// Timing measurements attached to a routing log record when available.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RoutingTiming {
+    pub(crate) latency_ms: Option<f64>,
+    pub(crate) ttft_ms: Option<f64>,
+}
+
 /// Append-only writer for one routing JSONL file.
 pub(crate) struct RoutingLog {
     file: fs::File,
+    #[cfg(test)]
     pub(crate) pricing: Pricing,
 }
 
@@ -46,20 +54,25 @@ impl RoutingLog {
             .map_err(|error| routing_log_error(&path, error))?;
         Ok(Self {
             file,
+            #[cfg(test)]
             pricing: Pricing::bundled().map_err(ServerError::new)?,
         })
     }
 
-    /// Writes one record for a finished call as a single JSON line.
-    pub(crate) fn append(
-        &mut self,
+    pub(crate) fn write_raw(&mut self, line: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(line)
+    }
+
+    pub(crate) fn encode_append(
+        pricing: &Pricing,
         context: RoutingLogContext,
         target: &str,
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
-    ) -> std::io::Result<()> {
-        let cost = self.pricing.cost(model, usage);
+        timing: RoutingTiming,
+    ) -> std::io::Result<Vec<u8>> {
+        let cost = pricing.cost(model, usage);
         let cache_creation_1h_tokens = usage
             .cache
             .as_ref()
@@ -94,16 +107,19 @@ impl RoutingLog {
             completion_tokens: usage.completion_tokens,
             reasoning_tokens: usage.reasoning_tokens,
             total_tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
+            latency_ms: timing.latency_ms.map(round_tenth),
+            ttft_ms: timing.ttft_ms.map(round_tenth),
         };
-        self.append_record(&record)
+        let mut line = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        Ok(line)
     }
 
-    pub(crate) fn append_outcome(
-        &mut self,
+    pub(crate) fn encode_outcome(
         context: &RoutingLogContext,
         metadata: OutcomeMetadata,
-    ) -> std::io::Result<()> {
-        self.append_record(&serde_json::json!({
+    ) -> std::io::Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(&serde_json::json!({
             "session_id": context.session_id,
             "outcome": LoggedOutcome {
                 ts: format_rfc3339_millis(SystemTime::now()).to_string(),
@@ -114,14 +130,29 @@ impl RoutingLog {
                 metadata,
             },
         }))
+        .map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        Ok(line)
     }
 
-    fn append_record(&mut self, record: &impl Serialize) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-
+    /// Writes one record for a finished call as a single JSON line.
+    #[cfg(test)]
+    pub(crate) fn append(
+        &mut self,
+        context: RoutingLogContext,
+        target: &str,
+        model: &str,
+        tier: Option<&str>,
+        usage: &Usage,
+        timing: RoutingTiming,
+    ) -> std::io::Result<()> {
+        let line = Self::encode_append(&self.pricing, context, target, model, tier, usage, timing)?;
         self.file.write_all(&line)
     }
+}
+
+fn round_tenth(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
 }
 
 /// Reads complete records without synchronizing with the writer.
@@ -292,6 +323,10 @@ struct RoutingRecord<'a> {
     completion_tokens: u64,
     reasoning_tokens: u64,
     total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_ms: Option<f64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -489,12 +524,18 @@ mod tests {
             "worker-model",
             None,
             &Usage::default(),
+            RoutingTiming {
+                latency_ms: Some(123.45),
+                ttft_ms: Some(45.67),
+            },
         )
         .expect("append");
         let line = fs::read_to_string(&path).expect("read log");
         let record: serde_json::Value = serde_json::from_str(line.trim()).expect("json record");
 
         assert_eq!(record["session_id"], "session-1");
+        assert_eq!(record["latency_ms"], 123.5);
+        assert_eq!(record["ttft_ms"], 45.7);
         assert_eq!(record["turn_id"], "turn-1");
         assert_eq!(record["agent_id"], "child-7");
         assert_eq!(record["parent_agent_id"], "thread-1");

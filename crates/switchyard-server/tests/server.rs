@@ -6901,3 +6901,101 @@ efficient_supports_attachments = {enabled}
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn vision_bridge_reroutes_image_requests_only() -> TestResult {
+    let calls = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let recorded = calls.clone();
+    let upstream = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let recorded = recorded.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or("unknown").to_owned();
+                recorded.lock().await.push(body);
+                Json(json!({
+                    "id": "chatcmpl-vb",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": format!("served-by:{model}")},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let _task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let app = build_switchyard_router(load_test_config(&format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{base_url}"
+max_retries = 0
+[targets]
+text_only = {{ id = "flashnext", llm_client = "local" }}
+vision_gpu = {{ id = "inkling", llm_client = "local" }}
+[routes.flashnext]
+id = "local-flashnext"
+type = "passthrough"
+target = "text_only"
+vision = true
+vision_route = "inkling"
+[routes.inkling]
+id = "inkling"
+type = "passthrough"
+target = "vision_gpu"
+vision = true
+"#
+    ))?);
+
+    // Text-only request stays on flashnext with no vision-bridge header.
+    let text_resp = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "local-flashnext",
+            "messages": [{"role": "user", "content": "hello"}]
+        })),
+    )
+    .await?;
+    assert_eq!(text_resp.status, StatusCode::OK);
+    assert!(text_resp.text()?.contains("served-by:flashnext"));
+    assert!(!text_resp.headers.contains_key("x-switchyard-vision-bridge"));
+
+    // Multimodal request transparently bridges to inkling and sets the header.
+    let img_resp = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "local-flashnext",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+                ]
+            }]
+        })),
+    )
+    .await?;
+    assert_eq!(img_resp.status, StatusCode::OK);
+    assert!(img_resp.text()?.contains("served-by:inkling"));
+    assert_eq!(
+        img_resp
+            .headers
+            .get("x-switchyard-vision-bridge")
+            .and_then(|v| v.to_str().ok()),
+        Some("inkling")
+    );
+    Ok(())
+}

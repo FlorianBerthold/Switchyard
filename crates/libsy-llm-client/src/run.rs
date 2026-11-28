@@ -92,6 +92,10 @@ pub async fn run(
     {
         observer(RunObservation::Outcome(metadata));
     }
+    let session_for_answer = algorithm
+        .tracks_answers()
+        .then(|| session_id(&outcome.request))
+        .flatten();
     let result = if let Some(response) = outcome.response {
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
@@ -110,22 +114,23 @@ pub async fn run(
         call_first_available(
             &clients,
             &algorithm_name,
-            &outcome.request,
-            outcome.fallback_request.as_ref(),
-            &outcome.candidate_requests,
+            outcome.request,
+            outcome.fallback_request,
+            outcome.candidate_requests,
             &outcome.selected_model_ids,
             &observe,
         )
         .await
-        .and_then(|(request, response)| clients.remember_state_owner(request, response))
+        .and_then(|(request, response)| match request {
+            Some(request) => clients.remember_state_owner(&request, response),
+            None => Ok(response),
+        })
     };
     if let Some(observer) = &observer {
         observer(RunObservation::RoutingOverhead(overhead));
     }
     let mut response = result?;
-    if algorithm.tracks_answers()
-        && let Some(session) = session_id(&outcome.request)
-    {
+    if let Some(session) = session_for_answer {
         response = report_answer(algorithm, session, response).await;
     }
     Ok((selected_model_id, response))
@@ -313,21 +318,41 @@ async fn serve(
 }
 
 /// Try candidates in order until one succeeds or a failure stops fallback.
-async fn call_first_available<'a>(
+async fn call_first_available(
     clients: &ClientRouter,
     algorithm: &str,
-    request: &'a Request,
-    fallback_request: Option<&'a Request>,
-    candidate_requests: &'a HashMap<ModelId, Request>,
+    request: Request,
+    fallback_request: Option<Request>,
+    mut candidate_requests: HashMap<ModelId, Request>,
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
-) -> Result<(&'a Request, Response)> {
+) -> Result<(Option<Request>, Response)> {
+    // Zero-clone fast path for single-candidate Chat/Anthropic routes (passthrough,
+    // single-target): move the request directly instead of cloning large JSON DOMs.
+    if models.len() == 1 {
+        let target = &models[0];
+        let request = candidate_requests.remove(target).unwrap_or(request);
+        let retain = clients.needs_state_tracking(&request).then(|| request.clone());
+        let prepared = clients.prepare_completion_request(request, target);
+        let response = call_one(
+            clients,
+            target,
+            prepared,
+            algorithm,
+            observe,
+            0,
+            1,
+            CallPhase::Completion,
+        )
+        .await?;
+        return Ok((retain, response));
+    }
     for (index, target) in models.iter().enumerate() {
         let request = candidate_requests
             .get(target)
-            .unwrap_or(match fallback_request {
+            .unwrap_or(match fallback_request.as_ref() {
                 Some(fallback) if index > 0 => fallback,
-                _ => request,
+                _ => &request,
             });
         let prepared = clients.prepare_completion_request(request.clone(), target);
         match call_one(
@@ -342,7 +367,12 @@ async fn call_first_available<'a>(
         )
         .await
         {
-            Ok(response) => return Ok((request, response)),
+            Ok(response) => {
+                let retain = clients
+                    .needs_state_tracking(request)
+                    .then(|| request.clone());
+                return Ok((retain, response));
+            }
             Err(error) if index + 1 == models.len() => return Err(error),
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
@@ -933,6 +963,21 @@ impl ClientRouter {
     }
 
     /// Record provider-owned Responses state or canonical history for a cross-format response.
+    fn needs_state_tracking(&self, request: &Request) -> bool {
+        if self.inner.track_provider_state {
+            return true;
+        }
+        let fields = &request.llm_request.extensions.fields;
+        let responses_format = WireFormat::OpenAiResponses.into();
+        request
+            .llm_request
+            .preservation
+            .requests
+            .contains_key(&responses_format)
+            || fields.contains_key("previous_response_id")
+            || fields.contains_key("conversation")
+    }
+
     fn remember_state_owner(&self, request: &Request, mut response: Response) -> Result<Response> {
         let Some(model) = response.served_model().cloned() else {
             return Ok(response);

@@ -154,6 +154,7 @@ pub struct Route {
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
+    vision_route: Option<Arc<str>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -212,7 +213,18 @@ impl Route {
             caller_auth,
             capabilities,
             infra: None,
+            vision_route: None,
         }
+    }
+
+    pub(crate) fn with_vision_route(mut self, vision_route: Option<String>) -> Self {
+        self.vision_route = vision_route.map(Arc::from);
+        self
+    }
+
+    /// Optional fallback route ID used when a request carries image/vision input.
+    pub fn vision_route(&self) -> Option<&str> {
+        self.vision_route.as_deref()
     }
 
     pub(crate) fn with_eligibility(

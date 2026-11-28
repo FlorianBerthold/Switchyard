@@ -163,6 +163,7 @@ pub(crate) struct RouteConfig {
     tool_calling: Option<bool>,
     reasoning: Option<bool>,
     vision: Option<bool>,
+    vision_route: Option<String>,
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
@@ -352,6 +353,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let tool_calling = take_optional(&mut table, "tool_calling")?;
         let reasoning = take_optional(&mut table, "reasoning")?;
         let vision = take_optional(&mut table, "vision")?;
+        let vision_route = take_optional(&mut table, "vision_route")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
@@ -362,6 +364,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             tool_calling,
             reasoning,
             vision,
+            vision_route,
             algorithm,
             infra,
             eligibility,
@@ -888,8 +891,21 @@ impl DeploymentConfig {
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
+            if let Some(vision_route) = config.vision_route.as_deref() {
+                if vision_route == config.id.as_str() {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} vision_route cannot reference itself ({vision_route})"
+                    )));
+                }
+                if !self.routes.values().any(|r| r.id.as_str() == vision_route) {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} vision_route references unknown route id {vision_route}"
+                    )));
+                }
+            }
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone());
+                .with_infra(config.infra.clone())
+                .with_vision_route(config.vision_route.clone());
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,

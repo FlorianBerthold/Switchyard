@@ -10,7 +10,7 @@ use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
 
 use crate::SharedRoutingLog;
-use crate::routing_log::RoutingLogContext;
+use crate::routing_log::{RoutingLogContext, RoutingTiming};
 use crate::stats::{StatsAccumulator, TokenUsage};
 
 /// Observes a routed response without changing its aggregate or streaming contents.
@@ -34,15 +34,26 @@ pub(crate) fn observe(
 
     let llm_response = match llm_response {
         LlmResponse::Agg(agg) => {
-            record_terminal(&stats, &agg.usage, &model, started, cache_eligible);
+            let latency_ms = record_terminal(&stats, &agg.usage, &model, started, None, cache_eligible);
             if let Some((log, context)) = routing_log {
-                log.append(context, &model, &provider_model, None, &agg.usage);
+                log.append(
+                    context,
+                    &model,
+                    &provider_model,
+                    None,
+                    &agg.usage,
+                    RoutingTiming {
+                        latency_ms: Some(latency_ms),
+                        ttft_ms: None,
+                    },
+                );
             }
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
             let wrapped = async_stream::stream! {
                 let mut latest_usage = None;
+                let mut first_token_latency: Option<Duration> = None;
                 let mut terminal_seen = false;
                 let mut recorded = false;
                 while let Some(item) = stream.next().await {
@@ -58,6 +69,9 @@ pub(crate) fn observe(
                     };
                     if let Ok(event) = &item {
                         for chunk in event.normalized() {
+                            if first_token_latency.is_none() && is_output_chunk(chunk) {
+                                first_token_latency = Some(started.elapsed());
+                            }
                             match chunk {
                                 LlmResponseChunk::Usage(usage) => {
                                     latest_usage = Some(usage.clone());
@@ -71,7 +85,17 @@ pub(crate) fn observe(
                     }
                     if failed && !recorded
                         && let Some((log, context)) = routing_log.as_ref() {
-                        log.append(context.clone(), &model, &provider_model, None, &Usage::default());
+                        log.append(
+                            context.clone(),
+                            &model,
+                            &provider_model,
+                            None,
+                            &Usage::default(),
+                            RoutingTiming {
+                                latency_ms: Some(started.elapsed().as_secs_f64() * 1_000.0),
+                                ttft_ms: first_token_latency.map(|d| d.as_secs_f64() * 1_000.0),
+                            },
+                        );
                     }
                     if failed {
                         record_stream_error(&stats, &model);
@@ -81,9 +105,26 @@ pub(crate) fn observe(
                     if !failed && !recorded && terminal_seen
                         && let Some(usage) = latest_usage.as_ref()
                     {
-                        record_terminal(&stats, usage, &model, started, cache_eligible);
+                        let latency_ms = record_terminal(
+                            &stats,
+                            usage,
+                            &model,
+                            started,
+                            first_token_latency,
+                            cache_eligible,
+                        );
                         if let Some((log, context)) = routing_log.as_ref() {
-                            log.append(context.clone(), &model, &provider_model, None, usage);
+                            log.append(
+                                context.clone(),
+                                &model,
+                                &provider_model,
+                                None,
+                                usage,
+                                RoutingTiming {
+                                    latency_ms: Some(latency_ms),
+                                    ttft_ms: first_token_latency.map(|d| d.as_secs_f64() * 1_000.0),
+                                },
+                            );
                         }
                         recorded = true;
                     }
@@ -94,9 +135,26 @@ pub(crate) fn observe(
                 }
                 if !recorded {
                     let usage = latest_usage.unwrap_or_default();
-                    record_terminal(&stats, &usage, &model, started, cache_eligible);
+                    let latency_ms = record_terminal(
+                        &stats,
+                        &usage,
+                        &model,
+                        started,
+                        first_token_latency,
+                        cache_eligible,
+                    );
                     if let Some((log, context)) = routing_log {
-                        log.append(context, &model, &provider_model, None, &usage);
+                        log.append(
+                            context,
+                            &model,
+                            &provider_model,
+                            None,
+                            &usage,
+                            RoutingTiming {
+                                latency_ms: Some(latency_ms),
+                                ttft_ms: first_token_latency.map(|d| d.as_secs_f64() * 1_000.0),
+                            },
+                        );
                     }
                 }
             };
@@ -133,22 +191,47 @@ pub(crate) fn token_usage(usage: &Usage) -> TokenUsage {
     }
 }
 
+fn is_output_chunk(chunk: &LlmResponseChunk) -> bool {
+    match chunk {
+        LlmResponseChunk::TextDelta { text, .. } | LlmResponseChunk::ReasoningDelta { text, .. } => {
+            !text.is_empty()
+        }
+        LlmResponseChunk::ReasoningDetailsDelta { details, text, .. } => {
+            !text.is_empty() || !details.is_empty()
+        }
+        LlmResponseChunk::ToolCallDelta {
+            id,
+            name,
+            arguments_delta,
+            ..
+        } => {
+            id.as_deref().is_some_and(|s| !s.is_empty())
+                || name.as_deref().is_some_and(|s| !s.is_empty())
+                || arguments_delta.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// Records final usage and latency in both OpenTelemetry metrics and JSON stats.
 fn record_terminal(
     stats: &StatsAccumulator,
     usage: &Usage,
     model: &str,
     started: Instant,
+    ttft: Option<Duration>,
     cache_eligible: f64,
-) {
+) -> f64 {
     let total_latency = started.elapsed();
+    let total_latency_ms = total_latency.as_secs_f64() * 1_000.0;
     let provider_model = stats.provider_model(&model.into());
     record_usage(usage, &provider_model);
-    record_latency(&provider_model, total_latency);
+    record_latency(&provider_model, total_latency, ttft);
     let mut token_usage = token_usage(usage);
     token_usage.cacheable_prompt_tokens =
         (token_usage.prompt_tokens as f64 * cache_eligible).round() as u64;
-    stats.record_usage(model, token_usage, total_latency.as_secs_f64() * 1_000.0);
+    stats.record_usage(model, token_usage, total_latency_ms);
+    total_latency_ms
 }
 
 fn attributes(model: &str) -> [KeyValue; 1] {
@@ -181,11 +264,19 @@ fn record_usage(usage: &Usage, model: &str) {
     }
 }
 
-fn record_latency(model: &str, latency: Duration) {
-    global::meter("switchyard")
+fn record_latency(model: &str, latency: Duration, ttft: Option<Duration>) {
+    let meter = global::meter("switchyard");
+    let attrs = attributes(model);
+    meter
         .f64_histogram("switchyard.total_latency_ms")
         .build()
-        .record(latency.as_secs_f64() * 1000.0, &attributes(model));
+        .record(latency.as_secs_f64() * 1000.0, &attrs);
+    if let Some(ttft) = ttft {
+        meter
+            .f64_histogram("switchyard.ttft_ms")
+            .build()
+            .record(ttft.as_secs_f64() * 1000.0, &attrs);
+    }
 }
 
 #[cfg(test)]

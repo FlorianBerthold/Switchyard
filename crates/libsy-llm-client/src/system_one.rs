@@ -36,6 +36,10 @@ impl SystemOneClient {
             });
         }
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(60))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()

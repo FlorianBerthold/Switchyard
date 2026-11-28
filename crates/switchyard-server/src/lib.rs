@@ -197,18 +197,57 @@ pub struct ServerState {
     model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
 
+enum RoutingLogCommand {
+    Write(Vec<u8>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 #[derive(Clone)]
 struct SharedRoutingLog {
-    writer: Arc<Mutex<routing_log::RoutingLog>>,
+    tx: std::sync::mpsc::SyncSender<RoutingLogCommand>,
+    pricing: Arc<Mutex<switchyard_costs::Pricing>>,
     path: PathBuf,
 }
 
 impl SharedRoutingLog {
     fn new(path: PathBuf) -> ServerResult<Self> {
-        Ok(Self {
-            writer: Arc::new(Mutex::new(routing_log::RoutingLog::new(path.clone())?)),
-            path,
-        })
+        let mut writer = routing_log::RoutingLog::new(path.clone())?;
+        let pricing = Arc::new(Mutex::new(
+            switchyard_costs::Pricing::bundled().map_err(ServerError::new)?,
+        ));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RoutingLogCommand>(4096);
+        let log_path = path.clone();
+        std::thread::Builder::new()
+            .name("switchyard-routing-log".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        RoutingLogCommand::Write(line) => {
+                            if let Err(error) = writer.write_raw(&line) {
+                                tracing::warn!(
+                                    path = %log_path.display(),
+                                    %error,
+                                    "routing log write failed"
+                                );
+                            }
+                        }
+                        RoutingLogCommand::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .map_err(|error| ServerError::new(format!("spawn routing log writer: {error}")))?;
+        Ok(Self { tx, pricing, path })
+    }
+
+    fn enqueue(&self, line: Vec<u8>) {
+        if let Err(std::sync::mpsc::TrySendError::Full(cmd)) =
+            self.tx.try_send(RoutingLogCommand::Write(line))
+            && self.tx.send(cmd).is_err()
+        {
+            tracing::warn!(path = %self.path.display(), "routing log writer channel closed");
+        }
     }
 
     fn append(
@@ -218,13 +257,25 @@ impl SharedRoutingLog {
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
+        timing: routing_log::RoutingTiming,
     ) {
-        if let Err(error) = self
-            .writer
-            .lock()
-            .append(context, target, model, tier, usage)
-        {
-            tracing::warn!(path = %self.path.display(), %error, "routing log append failed");
+        let encoded = {
+            let pricing = self.pricing.lock();
+            routing_log::RoutingLog::encode_append(
+                &pricing,
+                context,
+                target,
+                model,
+                tier,
+                usage,
+                timing,
+            )
+        };
+        match encoded {
+            Ok(line) => self.enqueue(line),
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "routing log encode failed");
+            }
         }
     }
 
@@ -232,6 +283,10 @@ impl SharedRoutingLog {
         &self,
         session_id: &str,
     ) -> std::io::Result<Option<routing_log::SessionStatsSnapshot>> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(RoutingLogCommand::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
         routing_log::snapshot(&self.path, session_id)
     }
 
@@ -243,8 +298,11 @@ impl SharedRoutingLog {
         if metadata.judgments.is_empty() {
             return;
         }
-        if let Err(error) = self.writer.lock().append_outcome(context, metadata) {
-            tracing::warn!(path = %self.path.display(), %error, "routing outcome append failed");
+        match routing_log::RoutingLog::encode_outcome(context, metadata) {
+            Ok(line) => self.enqueue(line),
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "routing outcome encode failed");
+            }
         }
     }
 }
@@ -254,6 +312,11 @@ impl ServerState {
     pub fn from_runner(runner: Runner) -> ServerResult<Self> {
         let metrics = metrics::registry().map_err(ServerError::new)?;
         let fallback_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(60))
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ServerError::new(error.to_string()))?;
@@ -287,7 +350,7 @@ impl ServerState {
             .routing_log
             .as_ref()
             .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
-        log.writer.lock().pricing = prices;
+        *log.pricing.lock() = prices;
         Ok(self)
     }
 
@@ -517,6 +580,10 @@ fn stats_observer(
                         route.provider_model(&call.selected_model),
                         None,
                         &Usage::default(),
+                        routing_log::RoutingTiming {
+                            latency_ms: Some(latency_ms),
+                            ttft_ms: None,
+                        },
                     );
                 }
                 stats.record_error(&call.selected_model);
@@ -536,6 +603,10 @@ fn stats_observer(
                     model,
                     Some(CLASSIFIER_TIER),
                     call.usage.as_ref().unwrap_or(&Usage::default()),
+                    routing_log::RoutingTiming {
+                        latency_ms: Some(latency_ms),
+                        ttft_ms: None,
+                    },
                 );
             }
             if call.is_success {
@@ -1085,7 +1156,7 @@ fn resolve_route(
                 "invalid_request_error",
             )
         })?;
-    let route = state.route_for_model(&requested_model).ok_or_else(|| {
+    let initial_route = state.route_for_model(&requested_model).ok_or_else(|| {
         error_response(
             StatusCode::NOT_FOUND,
             format!("No route registered for model {requested_model}"),
@@ -1093,6 +1164,27 @@ fn resolve_route(
             "model_not_found",
         )
     })?;
+    // Vision Bridge: if a text-only route declares `vision_route` and the request
+    // carries image input, transparently reroute to that vision-capable route.
+    let (route, bridged_vision_route) = match initial_route.vision_route() {
+        Some(vision_id) if capabilities::has_vision_input(&llm_request, &body) => {
+            let vision_route = state.route_for_model(vision_id).ok_or_else(|| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("route {requested_model} vision_route {vision_id} not registered"),
+                    "server_error",
+                    "server_error",
+                )
+            })?;
+            tracing::info!(
+                from_route = %requested_model,
+                to_route = %vision_id,
+                "vision_bridge rerouted multimodal request"
+            );
+            (vision_route, Some(vision_id))
+        }
+        _ => (initial_route, None),
+    };
     if let Err(RunnerError::IncompatibleCallerFormat(caller_auth)) =
         route.check_caller_format(wire_format)
     {
@@ -1120,6 +1212,13 @@ fn resolve_route(
             "invalid_request_error",
             "unsupported_capability",
         ));
+    }
+    let mut metadata = metadata;
+    if let Some(vision_id) = bridged_vision_route {
+        metadata
+            .extra_metadata
+            .get_or_insert_default()
+            .insert("switchyard.vision_bridge".to_string(), vision_id.to_string());
     }
     let request = Request {
         llm_request,
@@ -1149,6 +1248,12 @@ async fn handle_llm_request(
             route.algorithm_name(),
         )
     });
+    let vision_bridge_header = request
+        .metadata
+        .as_ref()
+        .and_then(|m| m.extra_metadata.as_ref())
+        .and_then(|e| e.get("switchyard.vision_bridge"))
+        .cloned();
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
     let stats = state.stats.for_route(route.clone());
@@ -1226,6 +1331,13 @@ async fn handle_llm_request(
     forward_upstream_headers(response.headers_mut(), &upstream_headers);
     if let Some(provider_model) = provider_model.as_ref() {
         attach_routing_headers(&mut response, provider_model);
+    }
+    if let Some(vision_route) = vision_bridge_header
+        && let Ok(val) = axum::http::HeaderValue::from_str(&vision_route)
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-switchyard-vision-bridge"), val);
     }
     response
 }

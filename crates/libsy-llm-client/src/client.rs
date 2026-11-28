@@ -163,9 +163,16 @@ impl TranslatingLlmClient {
             unavailable_until.insert(config.target_name.clone(), AtomicU64::new(0));
         }
         let build_client = |builder: reqwest::ClientBuilder| {
-            builder.build().map_err(|error| LlmClientError::Transport {
-                source: Box::new(error),
-            })
+            builder
+                .connect_timeout(Duration::from_secs(10))
+                .tcp_keepalive(Duration::from_secs(60))
+                .pool_max_idle_per_host(32)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .build()
+                .map_err(|error| LlmClientError::Transport {
+                    source: Box::new(error),
+                })
         };
         let client = build_client(reqwest::Client::builder())?;
         // A redirect could move provider-specific headers to another origin.

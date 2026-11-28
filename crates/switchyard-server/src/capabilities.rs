@@ -7,6 +7,15 @@ use serde_json::Value;
 use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice};
 use switchyard_runner::ModelCapabilities;
 
+/// Returns true if the request carries any image/vision input block (decoded or preserved).
+pub(crate) fn has_vision_input(request: &LlmRequest, body: &Value) -> bool {
+    let vision_disabled = ModelCapabilities {
+        vision: Some(false),
+        ..ModelCapabilities::default()
+    };
+    unsupported_capability(vision_disabled, request, body) == Some("vision")
+}
+
 /// Return the first explicitly disabled capability used by decoded or preserved input.
 /// Forwarding can retain provider JSON fields that decoding omits.
 pub(crate) fn unsupported_capability(
