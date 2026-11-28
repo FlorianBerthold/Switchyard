@@ -111,9 +111,38 @@ impl RoutedDecisionClient for SystemOneClient {
                             choice,
                             probabilities,
                         },
-                    ) if options.iter().any(|option| option.id == choice) => {
+                    ) => {
+                        let selected = match choice {
+                            Some(choice) if options.iter().any(|option| option.id == choice) => {
+                                choice
+                            }
+                            None => {
+                                let Some(probs) = probabilities.as_ref() else {
+                                    return Err(LlmClientError::ResponseTranslation(format!(
+                                        "answer {id:?} returned null choice without probabilities"
+                                    )));
+                                };
+                                options
+                                    .iter()
+                                    .filter_map(|option| {
+                                        probs.get(&option.id).map(|p| (&option.id, p.0))
+                                    })
+                                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|(opt_id, _)| opt_id.clone())
+                                    .ok_or_else(|| {
+                                        LlmClientError::ResponseTranslation(format!(
+                                            "answer {id:?} returned null choice with no matching option probabilities"
+                                        ))
+                                    })?
+                            }
+                            Some(_) => {
+                                return Err(LlmClientError::ResponseTranslation(format!(
+                                    "answer {id:?} has an unexpected choice value"
+                                )));
+                            }
+                        };
                         DecisionValue::Choice {
-                            selected: choice,
+                            selected,
                             probabilities,
                         }
                     }
@@ -249,11 +278,46 @@ enum WireValue {
         noul: Probability,
     },
     Choice {
-        choice: String,
+        choice: Option<String>,
         probabilities: Option<BTreeMap<String, Probability>>,
     },
     Score {
         score: ScoreValue,
         probabilities: Option<BTreeMap<String, Probability>>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_choice_accepts_null_choice_with_probabilities() {
+        let raw = r#"{
+            "model": "startlux-9b",
+            "answers": {
+                "route": {
+                    "type": "choice",
+                    "choice": null,
+                    "confidence": 0.40,
+                    "probabilities": {"capable": 0.70, "efficient": 0.30},
+                    "none_probability": 0.46
+                }
+            }
+        }"#;
+        let parsed: WireResponse = serde_json::from_str(raw).expect("null choice should deserialize");
+        let answer = parsed.answers.get("route").expect("route answer");
+        match &answer.value {
+            WireValue::Choice {
+                choice,
+                probabilities,
+            } => {
+                assert!(choice.is_none());
+                let probs = probabilities.as_ref().expect("probabilities");
+                assert!((probs["capable"].0 - 0.70).abs() < 1e-9);
+                assert!((probs["efficient"].0 - 0.30).abs() < 1e-9);
+            }
+            _ => panic!("expected WireValue::Choice"),
+        }
+    }
 }
