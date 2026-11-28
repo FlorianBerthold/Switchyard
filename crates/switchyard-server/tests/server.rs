@@ -7109,3 +7109,123 @@ target = "strong"
     assert_eq!(shadow_call["stream"], json!(false));
     Ok(())
 }
+
+#[tokio::test]
+async fn busy_overflow_spills_concurrent_request_and_recovers() -> TestResult {
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let started_tx = first_started.clone();
+    let release_rx = release_first.clone();
+    let upstream = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let started_tx = started_tx.clone();
+            let release_rx = release_rx.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or("unknown").to_owned();
+                if model == "inkling" && body["messages"][0]["content"] == "hold-slot" {
+                    started_tx.notify_one();
+                    release_rx.notified().await;
+                }
+                Json(json!({
+                    "id": "chatcmpl-ov",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": format!("served-by:{model}")},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let _task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let app = build_switchyard_router(load_test_config(&format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{base_url}"
+max_retries = 0
+[targets]
+fast = {{ id = "inkling", llm_client = "local" }}
+strong = {{ id = "flashnext", llm_client = "local" }}
+[routes.agent]
+id = "agent"
+type = "passthrough"
+target = "fast"
+overflow_route = "strong-direct"
+overflow_watch_target = "fast"
+overflow_max_in_flight = 1
+[routes.strong_direct]
+id = "strong-direct"
+type = "passthrough"
+target = "strong"
+"#
+    ))?);
+
+    // Request 1 occupies the single fast slot.
+    let app1 = app.clone();
+    let req1 = tokio::spawn(async move {
+        send(
+            &app1,
+            "POST",
+            "/v1/chat/completions",
+            Some(json!({
+                "model": "agent",
+                "messages": [{"role": "user", "content": "hold-slot"}]
+            })),
+        )
+        .await
+    });
+    first_started.notified().await;
+
+    // Request 2 arrives while Request 1 is active -> overflows immediately to strong-direct.
+    let resp2 = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "agent",
+            "messages": [{"role": "user", "content": "concurrent-turn"}]
+        })),
+    )
+    .await?;
+    assert_eq!(resp2.status, StatusCode::OK);
+    assert!(resp2.text()?.contains("served-by:flashnext"));
+    assert_eq!(
+        resp2
+            .headers
+            .get("x-switchyard-busy-overflow")
+            .and_then(|v| v.to_str().ok()),
+        Some("strong-direct")
+    );
+
+    // Release Request 1 and verify slot recovers for Request 3.
+    release_first.notify_one();
+    let resp1 = req1.await.unwrap()?;
+    assert_eq!(resp1.status, StatusCode::OK);
+    assert!(resp1.text()?.contains("served-by:inkling"));
+    assert!(!resp1.headers.contains_key("x-switchyard-busy-overflow"));
+
+    let resp3 = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "agent",
+            "messages": [{"role": "user", "content": "after-release"}]
+        })),
+    )
+    .await?;
+    assert_eq!(resp3.status, StatusCode::OK);
+    assert!(resp3.text()?.contains("served-by:inkling"));
+    assert!(!resp3.headers.contains_key("x-switchyard-busy-overflow"));
+    Ok(())
+}

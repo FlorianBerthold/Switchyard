@@ -167,6 +167,9 @@ pub(crate) struct RouteConfig {
     shadow_prefill_route: Option<String>,
     shadow_prefill_min_chars: Option<usize>,
     shadow_prefill_max_chars: Option<usize>,
+    overflow_route: Option<String>,
+    overflow_watch_target: Option<String>,
+    overflow_max_in_flight: Option<usize>,
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
@@ -360,6 +363,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let shadow_prefill_route = take_optional(&mut table, "shadow_prefill_route")?;
         let shadow_prefill_min_chars = take_optional(&mut table, "shadow_prefill_min_chars")?;
         let shadow_prefill_max_chars = take_optional(&mut table, "shadow_prefill_max_chars")?;
+        let overflow_route = take_optional(&mut table, "overflow_route")?;
+        let overflow_watch_target = take_optional(&mut table, "overflow_watch_target")?;
+        let overflow_max_in_flight = take_optional(&mut table, "overflow_max_in_flight")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
@@ -374,6 +380,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
             shadow_prefill_route,
             shadow_prefill_min_chars,
             shadow_prefill_max_chars,
+            overflow_route,
+            overflow_watch_target,
+            overflow_max_in_flight,
             algorithm,
             infra,
             eligibility,
@@ -943,10 +952,42 @@ impl DeploymentConfig {
             } else {
                 None
             };
+            let busy_overflow = if let Some(overflow_route) = config.overflow_route.as_deref() {
+                if overflow_route == config.id.as_str() {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} overflow_route cannot reference itself ({overflow_route})"
+                    )));
+                }
+                if !self
+                    .routes
+                    .values()
+                    .any(|r| r.id.as_str() == overflow_route)
+                {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} overflow_route references unknown route id {overflow_route}"
+                    )));
+                }
+                let max_in_flight = config
+                    .overflow_max_in_flight
+                    .unwrap_or(crate::route::DEFAULT_OVERFLOW_MAX_IN_FLIGHT);
+                if max_in_flight == 0 {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} overflow_max_in_flight must be >= 1"
+                    )));
+                }
+                Some(crate::route::BusyOverflowConfig {
+                    route: Arc::from(overflow_route),
+                    watch_target: config.overflow_watch_target.as_deref().map(Arc::from),
+                    max_in_flight,
+                })
+            } else {
+                None
+            };
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
                 .with_vision_route(config.vision_route.clone())
-                .with_shadow_prefill(shadow_prefill);
+                .with_shadow_prefill(shadow_prefill)
+                .with_busy_overflow(busy_overflow);
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,

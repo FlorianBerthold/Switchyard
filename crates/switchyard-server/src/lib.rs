@@ -184,6 +184,15 @@ struct DecisionLlmClientResponse {
     base_url: String,
 }
 
+/// RAII guard decrementing an active in-flight request counter when a turn finishes.
+pub(crate) struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Shared server state used by all endpoint handlers.
 #[derive(Clone)]
 pub struct ServerState {
@@ -198,6 +207,8 @@ pub struct ServerState {
     /// Bounds concurrent background SHADOWPREFILL requests (arXiv:2611.13176) so
     /// speculative warming never queues or competes with live traffic.
     shadow_prefill_slots: Arc<tokio::sync::Semaphore>,
+    /// Active in-flight request counts keyed by route/target name for `busy_overflow`.
+    in_flight: Arc<Mutex<std::collections::HashMap<Arc<str>, Arc<std::sync::atomic::AtomicUsize>>>>,
 }
 
 enum RoutingLogCommand {
@@ -332,6 +343,7 @@ impl ServerState {
             track_cache_eligibility: tracking_enabled_from_env(),
             model_catalog: Arc::default(),
             shadow_prefill_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            in_flight: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -367,6 +379,26 @@ impl ServerState {
 
     fn route_for_model(&self, model: &str) -> Option<&Route> {
         self.runner.route(model)
+    }
+
+    fn try_acquire_in_flight(&self, key: &str, max_in_flight: usize) -> Option<InFlightGuard> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = {
+            let mut map = self.in_flight.lock();
+            map.entry(Arc::from(key))
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .clone()
+        };
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max_in_flight {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(InFlightGuard(counter)),
+                Err(next) => cur = next,
+            }
+        }
     }
 
     fn decision_response(
@@ -1383,6 +1415,30 @@ async fn handle_llm_request(
         .and_then(|m| m.extra_metadata.as_ref())
         .and_then(|e| e.get("switchyard.vision_bridge"))
         .cloned();
+    // Concurrency-aware busy overflow (HW-Router, arXiv:2608.14575): if the route
+    // (or its watched single-lane target) already has `max_in_flight` active turns,
+    // spill immediately to `overflow_route` instead of queueing.
+    let (route, mut in_flight_guard, busy_overflow_header) = if let Some(ov) = route.busy_overflow()
+        && vision_bridge_header.is_none()
+    {
+        let watch_key = ov.watch_target.as_deref().unwrap_or(&requested_route_name);
+        if let Some(guard) = state.try_acquire_in_flight(watch_key, ov.max_in_flight) {
+            (route, Some((guard, ov.watch_target.clone())), None)
+        } else if let Some(overflow_route) = state.route_for_model(&ov.route) {
+            tracing::info!(
+                from_route = %requested_route_name,
+                overflow_route = %ov.route,
+                watch_key = %watch_key,
+                max_in_flight = ov.max_in_flight,
+                "busy_overflow spilled concurrent request"
+            );
+            (overflow_route, None, Some(ov.route.to_string()))
+        } else {
+            (route, None, None)
+        }
+    } else {
+        (route, None, None)
+    };
     let shadow_candidate = prepare_shadow_prefill(
         &state,
         route,
@@ -1421,6 +1477,20 @@ async fn handle_llm_request(
     // The response carries the candidate that actually served it. Fall back to the routing
     // selection for algorithms that return a response without an offloaded model call.
     let served_model = response.served_model().cloned().or(Some(selected_model));
+    // Keep the in-flight guard attached to the response stream only if this request
+    // actually landed on the watched target (or when watching the whole route).
+    let stream_guard = match in_flight_guard.take() {
+        Some((guard, Some(watch_target))) => {
+            if served_model.as_deref() == Some(watch_target.as_ref()) {
+                Some(guard)
+            } else {
+                drop(guard);
+                None
+            }
+        }
+        Some((guard, None)) => Some(guard),
+        None => None,
+    };
     let shadow_prefill_header = if let Some(shadow) = shadow_candidate {
         let already_on_shadow = served_model.as_ref().is_some_and(|model| {
             shadow.shadow_route.target(model).is_some()
@@ -1468,6 +1538,7 @@ async fn handle_llm_request(
             stats,
             cache_eligible,
             state.routing_log.zip(routing_log_context),
+            stream_guard,
         )
     } else {
         response
@@ -1504,6 +1575,14 @@ async fn handle_llm_request(
     {
         response.headers_mut().insert(
             axum::http::HeaderName::from_static("x-switchyard-shadow-prefill"),
+            val,
+        );
+    }
+    if let Some(overflow_route) = busy_overflow_header
+        && let Ok(val) = axum::http::HeaderValue::from_str(&overflow_route)
+    {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-switchyard-busy-overflow"),
             val,
         );
     }

@@ -162,6 +162,21 @@ pub struct ShadowPrefillConfig {
     pub max_chars: usize,
 }
 
+/// Default maximum concurrent requests allowed before spilling to `overflow_route`.
+pub const DEFAULT_OVERFLOW_MAX_IN_FLIGHT: usize = 1;
+
+/// Concurrency-aware overflow policy (`HW-Router`, arXiv:2608.14575).
+///
+/// When `max_in_flight` requests are already active on the route (or on
+/// `watch_target`, e.g., a single-lane `C=1` local GPU), concurrent arrivals
+/// spill immediately to `route` instead of queueing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusyOverflowConfig {
+    pub route: Arc<str>,
+    pub watch_target: Option<Arc<str>>,
+    pub max_in_flight: usize,
+}
+
 /// A configured route with optional target eligibility checks.
 #[derive(Clone)]
 pub struct Route {
@@ -173,6 +188,7 @@ pub struct Route {
     infra: Option<libsy::InfraPolicy>,
     vision_route: Option<Arc<str>>,
     shadow_prefill: Option<ShadowPrefillConfig>,
+    busy_overflow: Option<BusyOverflowConfig>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -233,6 +249,7 @@ impl Route {
             infra: None,
             vision_route: None,
             shadow_prefill: None,
+            busy_overflow: None,
         }
     }
 
@@ -257,6 +274,16 @@ impl Route {
     /// Optional background shadow-prefill policy for warming an alternate backend's KV cache.
     pub fn shadow_prefill(&self) -> Option<&ShadowPrefillConfig> {
         self.shadow_prefill.as_ref()
+    }
+
+    pub(crate) fn with_busy_overflow(mut self, busy_overflow: Option<BusyOverflowConfig>) -> Self {
+        self.busy_overflow = busy_overflow;
+        self
+    }
+
+    /// Optional concurrency-based overflow policy to avoid queueing behind a single-lane backend.
+    pub fn busy_overflow(&self) -> Option<&BusyOverflowConfig> {
+        self.busy_overflow.as_ref()
     }
 
     pub(crate) fn with_eligibility(

@@ -9,12 +9,13 @@ use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
 
-use crate::SharedRoutingLog;
 use crate::routing_log::{RoutingLogContext, RoutingTiming};
 use crate::stats::{StatsAccumulator, TokenUsage};
+use crate::{InFlightGuard, SharedRoutingLog};
 
 /// Observes a routed response without changing its aggregate or streaming contents.
 /// `model` is the served target; stats retain both target and provider aggregates.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn observe(
     response: Response,
     model: &str,
@@ -23,6 +24,7 @@ pub(crate) fn observe(
     stats: StatsAccumulator,
     cache_eligible: f64,
     routing_log: Option<(SharedRoutingLog, RoutingLogContext)>,
+    in_flight_guard: Option<InFlightGuard>,
 ) -> Response {
     let Response {
         llm_response,
@@ -34,7 +36,9 @@ pub(crate) fn observe(
 
     let llm_response = match llm_response {
         LlmResponse::Agg(agg) => {
-            let latency_ms = record_terminal(&stats, &agg.usage, &model, started, None, cache_eligible);
+            drop(in_flight_guard);
+            let latency_ms =
+                record_terminal(&stats, &agg.usage, &model, started, None, cache_eligible);
             if let Some((log, context)) = routing_log {
                 log.append(
                     context,
@@ -52,6 +56,7 @@ pub(crate) fn observe(
         }
         LlmResponse::Stream(mut stream) => {
             let wrapped = async_stream::stream! {
+                let _in_flight_guard = in_flight_guard;
                 let mut latest_usage = None;
                 let mut first_token_latency: Option<Duration> = None;
                 let mut terminal_seen = false;
@@ -193,9 +198,8 @@ pub(crate) fn token_usage(usage: &Usage) -> TokenUsage {
 
 fn is_output_chunk(chunk: &LlmResponseChunk) -> bool {
     match chunk {
-        LlmResponseChunk::TextDelta { text, .. } | LlmResponseChunk::ReasoningDelta { text, .. } => {
-            !text.is_empty()
-        }
+        LlmResponseChunk::TextDelta { text, .. }
+        | LlmResponseChunk::ReasoningDelta { text, .. } => !text.is_empty(),
         LlmResponseChunk::ReasoningDetailsDelta { details, text, .. } => {
             !text.is_empty() || !details.is_empty()
         }
