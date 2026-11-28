@@ -6052,7 +6052,7 @@ async fn advisor_route_routing_log_records_classifier_tier() -> TestResult {
     let temp_dir = tempfile::tempdir()?;
     let log_path = temp_dir.path().join("routing.jsonl");
     let state = advisor_state(&upstream.base_url)?.with_routing_log(&log_path)?;
-    let app = build_switchyard_router(state);
+    let app = build_switchyard_router(state.clone());
 
     let response = send_with_headers(
         &app,
@@ -6066,6 +6066,7 @@ async fn advisor_route_routing_log_records_classifier_tier() -> TestResult {
     )
     .await?;
     assert_eq!(response.status, StatusCode::OK);
+    state.flush_routing_log();
 
     let records: Vec<Value> = std::fs::read_to_string(&log_path)?
         .lines()

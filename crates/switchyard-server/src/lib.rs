@@ -287,14 +287,18 @@ impl SharedRoutingLog {
         }
     }
 
-    fn snapshot_session(
-        &self,
-        session_id: &str,
-    ) -> std::io::Result<Option<routing_log::SessionStatsSnapshot>> {
+    fn flush(&self) {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if self.tx.send(RoutingLogCommand::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv();
         }
+    }
+
+    fn snapshot_session(
+        &self,
+        session_id: &str,
+    ) -> std::io::Result<Option<routing_log::SessionStatsSnapshot>> {
+        self.flush();
         routing_log::snapshot(&self.path, session_id)
     }
 
@@ -351,6 +355,13 @@ impl ServerState {
     pub fn with_routing_log(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
         self.routing_log = Some(SharedRoutingLog::new(path.into())?);
         Ok(self)
+    }
+
+    /// Waits until all queued async routing-log records have been written to disk.
+    pub fn flush_routing_log(&self) {
+        if let Some(log) = &self.routing_log {
+            log.flush();
+        }
     }
 
     /// This method loads rates in USD per million tokens for saved routing records.
