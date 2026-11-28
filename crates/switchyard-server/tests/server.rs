@@ -6999,3 +6999,113 @@ vision = true
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn shadow_prefill_warms_alternate_backend_above_min_chars() -> TestResult {
+    let calls = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let recorded = calls.clone();
+    let upstream = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let recorded = recorded.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or("unknown").to_owned();
+                recorded.lock().await.push(body);
+                Json(json!({
+                    "id": "chatcmpl-sp",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": format!("served-by:{model}")},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 1, "total_tokens": 51}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let _task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let app = build_switchyard_router(load_test_config(&format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{base_url}"
+max_retries = 0
+[targets]
+fast = {{ id = "inkling", llm_client = "local" }}
+strong = {{ id = "flashnext", llm_client = "local" }}
+[routes.agent]
+id = "agent"
+type = "passthrough"
+target = "fast"
+shadow_prefill_route = "strong-direct"
+shadow_prefill_min_chars = 60
+[routes.strong_direct]
+id = "strong-direct"
+type = "passthrough"
+target = "strong"
+"#
+    ))?);
+
+    // Short prompt (< 60 chars) does not fire shadow prefill.
+    let short_resp = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "agent",
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await?;
+    assert_eq!(short_resp.status, StatusCode::OK);
+    assert!(
+        !short_resp
+            .headers
+            .contains_key("x-switchyard-shadow-prefill")
+    );
+
+    // Long prompt (>= 60 chars) fires background max_tokens=1 shadow prefill to strong-direct.
+    let long_prompt = "x".repeat(100);
+    let long_resp = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "agent",
+            "messages": [{"role": "user", "content": long_prompt}],
+            "max_tokens": 256
+        })),
+    )
+    .await?;
+    assert_eq!(long_resp.status, StatusCode::OK);
+    assert_eq!(
+        long_resp
+            .headers
+            .get("x-switchyard-shadow-prefill")
+            .and_then(|v| v.to_str().ok()),
+        Some("strong-direct")
+    );
+
+    // Wait briefly for the spawned background shadow prefill to hit the mock upstream.
+    for _ in 0..40 {
+        if calls.lock().await.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let recorded = calls.lock().await;
+    let shadow_call = recorded
+        .iter()
+        .find(|body| body["model"].as_str() == Some("flashnext"))
+        .expect("shadow prefill should hit alternate backend");
+    assert_eq!(shadow_call["max_tokens"], json!(1));
+    assert_eq!(shadow_call["stream"], json!(false));
+    Ok(())
+}

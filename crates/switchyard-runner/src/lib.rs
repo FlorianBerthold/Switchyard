@@ -40,7 +40,9 @@ pub use libsy::{RoutingOutcome, RuntimeModels};
 pub use provider_key_redactor::ProviderKeyRedactor;
 #[cfg(not(target_os = "wasi"))]
 pub use route::{
-    AuxiliaryTarget, CallerAuthKind, ModelCapabilities, Route, RunOutput, RunnerError,
+    AuxiliaryTarget, CallerAuthKind, DEFAULT_SHADOW_PREFILL_MAX_CHARS,
+    DEFAULT_SHADOW_PREFILL_MIN_CHARS, ModelCapabilities, Route, RunOutput, RunnerError,
+    ShadowPrefillConfig,
 };
 #[cfg(not(target_os = "wasi"))]
 pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};

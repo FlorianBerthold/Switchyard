@@ -164,6 +164,9 @@ pub(crate) struct RouteConfig {
     reasoning: Option<bool>,
     vision: Option<bool>,
     vision_route: Option<String>,
+    shadow_prefill_route: Option<String>,
+    shadow_prefill_min_chars: Option<usize>,
+    shadow_prefill_max_chars: Option<usize>,
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
@@ -354,6 +357,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let reasoning = take_optional(&mut table, "reasoning")?;
         let vision = take_optional(&mut table, "vision")?;
         let vision_route = take_optional(&mut table, "vision_route")?;
+        let shadow_prefill_route = take_optional(&mut table, "shadow_prefill_route")?;
+        let shadow_prefill_min_chars = take_optional(&mut table, "shadow_prefill_min_chars")?;
+        let shadow_prefill_max_chars = take_optional(&mut table, "shadow_prefill_max_chars")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
@@ -365,6 +371,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
             reasoning,
             vision,
             vision_route,
+            shadow_prefill_route,
+            shadow_prefill_min_chars,
+            shadow_prefill_max_chars,
             algorithm,
             infra,
             eligibility,
@@ -903,9 +912,41 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            let shadow_prefill = if let Some(shadow_route) = config.shadow_prefill_route.as_deref()
+            {
+                if shadow_route == config.id.as_str() {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} shadow_prefill_route cannot reference itself ({shadow_route})"
+                    )));
+                }
+                if !self.routes.values().any(|r| r.id.as_str() == shadow_route) {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} shadow_prefill_route references unknown route id {shadow_route}"
+                    )));
+                }
+                let min_chars = config
+                    .shadow_prefill_min_chars
+                    .unwrap_or(crate::route::DEFAULT_SHADOW_PREFILL_MIN_CHARS);
+                let max_chars = config
+                    .shadow_prefill_max_chars
+                    .unwrap_or(crate::route::DEFAULT_SHADOW_PREFILL_MAX_CHARS);
+                if min_chars > max_chars {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} shadow_prefill_min_chars ({min_chars}) exceeds shadow_prefill_max_chars ({max_chars})"
+                    )));
+                }
+                Some(crate::route::ShadowPrefillConfig {
+                    route: Arc::from(shadow_route),
+                    min_chars,
+                    max_chars,
+                })
+            } else {
+                None
+            };
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
-                .with_vision_route(config.vision_route.clone());
+                .with_vision_route(config.vision_route.clone())
+                .with_shadow_prefill(shadow_prefill);
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,

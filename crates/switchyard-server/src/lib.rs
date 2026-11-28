@@ -195,6 +195,9 @@ pub struct ServerState {
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
     model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    /// Bounds concurrent background SHADOWPREFILL requests (arXiv:2611.13176) so
+    /// speculative warming never queues or competes with live traffic.
+    shadow_prefill_slots: Arc<tokio::sync::Semaphore>,
 }
 
 enum RoutingLogCommand {
@@ -262,13 +265,7 @@ impl SharedRoutingLog {
         let encoded = {
             let pricing = self.pricing.lock();
             routing_log::RoutingLog::encode_append(
-                &pricing,
-                context,
-                target,
-                model,
-                tier,
-                usage,
-                timing,
+                &pricing, context, target, model, tier, usage, timing,
             )
         };
         match encoded {
@@ -334,6 +331,7 @@ impl ServerState {
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
             model_catalog: Arc::default(),
+            shadow_prefill_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -1215,10 +1213,10 @@ fn resolve_route(
     }
     let mut metadata = metadata;
     if let Some(vision_id) = bridged_vision_route {
-        metadata
-            .extra_metadata
-            .get_or_insert_default()
-            .insert("switchyard.vision_bridge".to_string(), vision_id.to_string());
+        metadata.extra_metadata.get_or_insert_default().insert(
+            "switchyard.vision_bridge".to_string(),
+            vision_id.to_string(),
+        );
     }
     let request = Request {
         llm_request,
@@ -1226,6 +1224,135 @@ fn resolve_route(
         metadata: Some(metadata),
     };
     Ok((route, request))
+}
+
+/// Zero-allocation estimate of string payload bytes in a JSON request body.
+fn estimate_json_text_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(estimate_json_text_bytes).sum(),
+        Value::Object(map) => map.values().map(estimate_json_text_bytes).sum(),
+        _ => 0,
+    }
+}
+
+struct ShadowPrefillTask {
+    shadow_route: Route,
+    shadow_route_id: Arc<str>,
+    raw_body: Value,
+    metadata: Option<Metadata>,
+    wire_format: WireFormat,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+fn prepare_shadow_prefill(
+    state: &ServerState,
+    route: &Route,
+    request: &Request,
+    wire_format: WireFormat,
+    vision_bridged: bool,
+) -> Option<ShadowPrefillTask> {
+    let cfg = route.shadow_prefill()?;
+    if vision_bridged {
+        return None;
+    }
+    let raw_body = request.raw_request.as_ref()?;
+    if capabilities::has_vision_input(&request.llm_request, raw_body) {
+        return None;
+    }
+    let text_bytes = estimate_json_text_bytes(raw_body);
+    if text_bytes < cfg.min_chars || text_bytes > cfg.max_chars {
+        return None;
+    }
+    let shadow_route = state.route_for_model(&cfg.route)?.clone();
+    let permit = state
+        .shadow_prefill_slots
+        .clone()
+        .try_acquire_owned()
+        .ok()?;
+    Some(ShadowPrefillTask {
+        shadow_route,
+        shadow_route_id: Arc::clone(&cfg.route),
+        raw_body: raw_body.clone(),
+        metadata: request.metadata.clone(),
+        wire_format,
+        _permit: permit,
+    })
+}
+
+async fn run_shadow_prefill(
+    mut task: ShadowPrefillTask,
+    from_route: String,
+    served_target: String,
+) {
+    let started = Instant::now();
+    if let Some(obj) = task.raw_body.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            Value::String(task.shadow_route_id.to_string()),
+        );
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.remove("stream_options");
+        obj.remove("max_completion_tokens");
+        if matches!(task.wire_format, WireFormat::OpenAiResponses) {
+            obj.insert("max_output_tokens".to_string(), Value::from(1));
+        } else {
+            obj.insert("max_tokens".to_string(), Value::from(1));
+        }
+    }
+    let llm_request = match observed_translation::decode_request(&task.raw_body, task.wire_format) {
+        Ok(req) => req,
+        Err(error) => {
+            tracing::debug!(
+                from_route = %from_route,
+                shadow_route = %task.shadow_route_id,
+                %error,
+                "shadow_prefill skipped: failed to decode request"
+            );
+            return;
+        }
+    };
+    let shadow_request = Request {
+        llm_request,
+        raw_request: Some(task.raw_body),
+        metadata: task.metadata,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        task.shadow_route.execute(shadow_request, None),
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match result {
+        Ok(Ok(_)) => {
+            tracing::info!(
+                from_route = %from_route,
+                served_target = %served_target,
+                shadow_route = %task.shadow_route_id,
+                shadow_prefill_ms = %format!("{elapsed_ms:.1}"),
+                "shadow_prefill warmed alternate backend"
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(
+                from_route = %from_route,
+                served_target = %served_target,
+                shadow_route = %task.shadow_route_id,
+                shadow_prefill_ms = %format!("{elapsed_ms:.1}"),
+                %error,
+                "shadow_prefill failed"
+            );
+        }
+        Err(_) => {
+            tracing::debug!(
+                from_route = %from_route,
+                served_target = %served_target,
+                shadow_route = %task.shadow_route_id,
+                shadow_prefill_ms = %format!("{elapsed_ms:.1}"),
+                "shadow_prefill timed out"
+            );
+        }
+    }
 }
 
 /// Resolves and executes an LLM request, attaching route identity when durable logging is enabled.
@@ -1242,18 +1369,27 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let routing_log_context = routing_log_context.map(|context| {
-        context.with_route(
-            request.llm_request.model.as_deref().unwrap_or_default(),
-            route.algorithm_name(),
-        )
-    });
+    let requested_route_name = request
+        .llm_request
+        .model
+        .as_deref()
+        .unwrap_or_default()
+        .to_string();
+    let routing_log_context = routing_log_context
+        .map(|context| context.with_route(&requested_route_name, route.algorithm_name()));
     let vision_bridge_header = request
         .metadata
         .as_ref()
         .and_then(|m| m.extra_metadata.as_ref())
         .and_then(|e| e.get("switchyard.vision_bridge"))
         .cloned();
+    let shadow_candidate = prepare_shadow_prefill(
+        &state,
+        route,
+        &request,
+        wire_format,
+        vision_bridge_header.is_some(),
+    );
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
     let stats = state.stats.for_route(route.clone());
@@ -1285,6 +1421,29 @@ async fn handle_llm_request(
     // The response carries the candidate that actually served it. Fall back to the routing
     // selection for algorithms that return a response without an offloaded model call.
     let served_model = response.served_model().cloned().or(Some(selected_model));
+    let shadow_prefill_header = if let Some(shadow) = shadow_candidate {
+        let already_on_shadow = served_model.as_ref().is_some_and(|model| {
+            shadow.shadow_route.target(model).is_some()
+                || model.as_str() == shadow.shadow_route_id.as_ref()
+        });
+        if already_on_shadow {
+            None
+        } else {
+            let shadow_id = shadow.shadow_route_id.to_string();
+            let served_name = served_model
+                .as_ref()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            tokio::spawn(run_shadow_prefill(
+                shadow,
+                requested_route_name,
+                served_name,
+            ));
+            Some(shadow_id)
+        }
+    } else {
+        None
+    };
     // Keep the provider identity separate from the selected target for reporting.
     let provider_model = served_model
         .as_ref()
@@ -1335,9 +1494,18 @@ async fn handle_llm_request(
     if let Some(vision_route) = vision_bridge_header
         && let Ok(val) = axum::http::HeaderValue::from_str(&vision_route)
     {
-        response
-            .headers_mut()
-            .insert(axum::http::HeaderName::from_static("x-switchyard-vision-bridge"), val);
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-switchyard-vision-bridge"),
+            val,
+        );
+    }
+    if let Some(shadow_route) = shadow_prefill_header
+        && let Ok(val) = axum::http::HeaderValue::from_str(&shadow_route)
+    {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-switchyard-shadow-prefill"),
+            val,
+        );
     }
     response
 }

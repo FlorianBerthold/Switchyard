@@ -145,6 +145,23 @@ struct EligibilityExecution {
     lanes: EligibleLanes,
 }
 
+/// Default minimum prompt text size (bytes) before firing a background shadow prefill.
+pub const DEFAULT_SHADOW_PREFILL_MIN_CHARS: usize = 1_500;
+/// Default maximum prompt text size (bytes) eligible for background shadow prefill.
+pub const DEFAULT_SHADOW_PREFILL_MAX_CHARS: usize = 262_144;
+
+/// Background shadow-prefill policy (`SHADOWPREFILL`, arXiv:2611.13176).
+///
+/// When a multi-tier route serves a text turn on one backend, the server fires
+/// a bounded, fire-and-forget `max_tokens = 1` prefill to `route` so a later
+/// escalation gets a prefix KV/HiCache hit instead of a cold prefill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowPrefillConfig {
+    pub route: Arc<str>,
+    pub min_chars: usize,
+    pub max_chars: usize,
+}
+
 /// A configured route with optional target eligibility checks.
 #[derive(Clone)]
 pub struct Route {
@@ -155,6 +172,7 @@ pub struct Route {
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
     vision_route: Option<Arc<str>>,
+    shadow_prefill: Option<ShadowPrefillConfig>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -214,6 +232,7 @@ impl Route {
             capabilities,
             infra: None,
             vision_route: None,
+            shadow_prefill: None,
         }
     }
 
@@ -225,6 +244,19 @@ impl Route {
     /// Optional fallback route ID used when a request carries image/vision input.
     pub fn vision_route(&self) -> Option<&str> {
         self.vision_route.as_deref()
+    }
+
+    pub(crate) fn with_shadow_prefill(
+        mut self,
+        shadow_prefill: Option<ShadowPrefillConfig>,
+    ) -> Self {
+        self.shadow_prefill = shadow_prefill;
+        self
+    }
+
+    /// Optional background shadow-prefill policy for warming an alternate backend's KV cache.
+    pub fn shadow_prefill(&self) -> Option<&ShadowPrefillConfig> {
+        self.shadow_prefill.as_ref()
     }
 
     pub(crate) fn with_eligibility(
